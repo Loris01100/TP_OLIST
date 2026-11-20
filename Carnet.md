@@ -342,3 +342,98 @@ Les problèmes ne se valent pas. On les classe en trois groupes pour l'étape 4 
 3. **Particularités normales à gérer sans rejeter** : commentaires vides, avis multiples par commande, écarts payé /
    facturé, frais de port nuls, produits lourds ou chers, doublons de geolocation (résolus par l'agrégation par
    préfixe de l'étape 2).
+
+## Demi-journée 1 — Étape 4 : les règles de nettoyage
+
+Les règles sont dans le module [src/nettoyage.py](src/nettoyage.py), pas dans un notebook. Le notebook
+[notebooks/03_nettoyage.ipynb](notebooks/03_nettoyage.ipynb) ne fait que les appeler et mesurer leur effet. Les tests
+sont dans [tests/test_nettoyage.py](tests/test_nettoyage.py) (`docker compose exec jupyter python -m pytest`, 62 tests).
+
+### Comment le module est construit
+
+- **Une fonction par table** : `nettoyer_commandes`, `nettoyer_articles`, `nettoyer_paiements`, `nettoyer_avis`,
+  `nettoyer_produits`, `nettoyer_clients`, `nettoyer_vendeurs`, `nettoyer_geolocalisation`, `nettoyer_traductions`.
+  Chacune prend le DataFrame brut et renvoie `(propre, rejets)`. `rejets` contient les lignes **telles qu'elles
+  étaient en entrée** (on voit la valeur fautive) avec une colonne `raison_rejet`. Une ligne qui enfreint plusieurs
+  règles porte la raison de la première.
+- **Rejeter ou corriger.** On rejette une ligne quand elle est inutilisable (identifiant faux, montant illisible,
+  type inconnu). Quand seule une valeur est fausse et que le reste de la ligne est bon, on corrige cette valeur
+  (souvent en la vidant) et on garde la ligne. Le nombre de corrections par règle est dans `propre.attrs["corrections"]`
+  et dans les journaux : Airflow pourra le reprendre dans son compte rendu.
+- **Aucune lecture ni écriture de fichier** dans ces fonctions. Les contrôles entre tables passent par des paramètres
+  facultatifs (`nettoyer_articles(df, ids_commandes=..., ids_produits=..., ids_vendeurs=...)`) : pour l'historique, on
+  donne les identifiants des tables propres ; pour un CSV de la boutique, Airflow donnera ceux de la base.
+  `nettoyer_tout(bruts)` enchaîne les 9 tables dans le bon ordre.
+- **Les colonnes attendues sont vérifiées** : s'il en manque une, la fonction lève une erreur claire au lieu de
+  produire des données fausses. C'est ce qui fera rejeter un CSV mal formé.
+- **Les types** : dates lues en heure de São Paulo puis converties en UTC (`datetime64[us, UTC]`) ; montants en
+  `Decimal` arrondis au centime (pas de flottant, pour coller au `NUMERIC(10,2)` de PostgreSQL) ; compteurs en
+  entiers (`Int64`, qui accepte les valeurs manquantes) ; identifiants et codes postaux en texte.
+
+Deux détails sur les dates. Le Brésil avait une heure d'été jusqu'en 2019 : on ne peut donc pas simplement ajouter
+3 heures. Une heure qui n'existe pas (le passage à l'heure d'été se faisait à minuit, minuit devenait 1 h) est décalée
+vers l'avant. Une heure qui existe deux fois (au retour à l'heure d'hiver) est lue comme heure d'hiver. Et une date
+qui a déjà un fuseau, par exemple une donnée propre relue, est seulement ramenée en UTC : c'est ce qui rend la
+conversion idempotente.
+
+### Les règles, problème par problème
+
+| Table | Problème (audit) | Règle | Justification | Effet sur Olist |
+|---|---|---|---|---|
+| toutes | identifiant qui n'est pas un id Olist | rejet si ce ne sont pas 32 caractères hexadécimaux | la clé est inutilisable, et la boutique doit produire le même format | 0 |
+| toutes | clé en double | rejet de la 2ᵉ occurrence et des suivantes, **parmi les lignes valides** | une ligne invalide ne doit pas chasser la bonne ; protège aussi contre un CSV recopié | 0 (hors avis et geolocation) |
+| orders | statut inconnu, date d'achat absente | rejet | sans date d'achat, ni récence ni courbe mensuelle | 0 |
+| orders | remise au transporteur avant l'achat | date de remise vidée (NaT) | impossible ; la commande reste réelle, seule cette date est fausse | 166 |
+| orders | livrée avant la remise au transporteur | date de remise vidée | la date de livraison, vue par le client, sert aux délais et aux retards : on la garde et on sacrifie la moins utile | 23 |
+| orders | autre date (validation, livraison, estimation) avant l'achat | date vidée | même raisonnement ; aucune dans Olist mais la règle protège les CSV de la boutique | 0 |
+| order_items | prix nul, négatif ou illisible ; port négatif ou illisible | rejet | un article sans prix fausse le chiffre d'affaires | 0 |
+| order_items | article d'une commande, d'un produit ou d'un vendeur inconnu | rejet | clé étrangère cassée | 0 |
+| payments | type `not_defined` | rejet | les 3 cas valent 0 R$ et portent sur des commandes annulées : aucune information perdue | 3 |
+| payments | 0 échéance | remplacé par 1 | payer « en 0 fois » veut dire payer comptant | 2 |
+| payments | montant négatif, plusieurs échéances hors carte | rejet | impossible ; aucun cas dans Olist, mais la boutique n'autorise les échéances que par carte | 0 |
+| reviews | plusieurs avis pour une commande (202 avec des notes différentes) | on garde le plus récent, les autres sont rejetés | c'est le dernier avis du client ; une moyenne inventerait une note qu'il n'a jamais donnée | 551 |
+| reviews | note hors de 1 à 5 ou non entière ; commentaire fait d'espaces | rejet ; commentaire vidé | — | 0 |
+| products | catégorie manquante | `sem_categoria` | le catalogue de la boutique est organisé par catégorie : il faut une case pour ces produits | 610 |
+| products | poids ou dimension ≤ 0 | valeur vidée | un produit de 0 g n'existe pas ; vider vaut mieux qu'inventer | 4 |
+| products | densité > 10 g/cm³ (plus que l'acier) | poids **et** dimensions vidés | on ne sait pas laquelle des quatre valeurs est fausse | 18 |
+| products | — | aucun produit n'est rejeté pour ses mesures | rejeter le produit rendrait orphelins les articles qui le citent | — |
+| translation | 2 catégories sans traduction | traductions ajoutées, plus `sem_categoria` → `uncategorized` | toutes les catégories doivent pouvoir s'afficher | +3 lignes |
+| customers, sellers | villes mal saisies | minuscules, sans accents, sans le « / État » ou « - État » final, sans parenthèse ; `sp` → `sao paulo`, `sbc` → `sao bernardo do campo` | une ville = une seule écriture, sinon les regroupements par ville se dispersent | 34 villes réécrites |
+| sellers | « ville » qui est un code postal ou un e-mail | ville vidée, vendeur gardé | le vendeur existe, seule la ville est perdue (le code postal le situe encore) | 2 |
+| customers, sellers, geolocation | code postal lu comme nombre | texte sur 5 chiffres, zéro initial remis | `1037` et `01037` sont le même préfixe | 0 (lus en texte) |
+| customers, sellers, geolocation | État hors des 27 | rejet | la boutique valide l'État sur la même liste | 0 |
+| geolocation | points hors du Brésil | rejet (boîte lat −33,75..5,27, lng −73,99..−28,84) | — | 31 |
+| geolocation | lignes en double | rejet, **après** normalisation des villes | `sao paulo` et `são paulo` au même endroit sont le même point | 279 669 |
+
+Bilan : aucune commande, aucun article, aucun client ni produit n'est rejeté. Les seuls rejets sont 3 paiements à
+0 R$, 551 avis en surnombre et des points de geolocation. Le chiffre d'affaires est le même avant et après :
+15 843 553,24 R$ côté articles (prix + port), 16 008 872,12 R$ côté paiements.
+
+**Correction de l'audit sur les points hors du Brésil.** L'audit en comptait 42 avec une boîte qui s'arrêtait à la
+longitude −34. Or 11 de ces points sont à Fernando de Noronha (préfixe 53990, Pernambouc), une île brésilienne à
+350 km des côtes. On a élargi la boîte jusqu'à −28,84 pour les garder : il reste 31 vrais points aberrants.
+
+### Ce qu'on a choisi de ne pas toucher
+
+- **Les 1 359 remises au transporteur avant la validation** (médiane : 17 h). On les avait classées en erreurs, mais
+  en regardant de plus près, c'est surtout la validation du paiement qui est enregistrée en retard. Nos délais se
+  calculent depuis l'achat, pas depuis la validation : on garde les deux dates telles quelles.
+- **Les 6 commandes annulées qui ont une date de livraison.** Livrée puis annulée, c'est plausible (retour,
+  remboursement). Le statut suffit pour les écarter des ventes.
+- **Les dates manquantes logiques** (une commande non livrée n'a pas de date de livraison), les 8 commandes
+  `delivered` sans date de livraison (elles ne compteront pas dans les délais), les écarts payé / facturé, les frais de
+  port nuls, les produits lourds ou chers, les avis créés avant la livraison : ce sont des particularités normales.
+- **Les points de geolocation éloignés de leur préfixe** : la médiane par préfixe, calculée à l'étape 5, les absorbe.
+  Les rejeter ici aurait déplacé la médiane et rendu la règle non idempotente.
+
+Les **filtres métier** (commandes annulées ou indisponibles et leurs articles, commandes bloquées « en cours »,
+mois quasi vides du début et de la fin) ne sont pas du nettoyage : ces données sont justes, c'est l'usage qui
+décide de les compter ou non. On les traite à l'étape 5, au moment de choisir les données finales.
+
+### Idempotence
+
+Relancer `nettoyer_tout` sur les données propres ne rejette rien, ne corrige rien et rend exactement les mêmes
+DataFrames (`pd.testing.assert_frame_equal` sur les 9 tables, dans le notebook). Un test pytest le vérifie aussi pour
+chaque fonction. Cela tient à la façon dont les règles sont écrites : une date vidée ne déclenche plus la règle, une
+ville normalisée reste la même, une date déjà en UTC n'est pas décalée une seconde fois. Le nettoyage complet prend
+environ 7 s (1,4 million de lignes, dont 1 million pour geolocation).
