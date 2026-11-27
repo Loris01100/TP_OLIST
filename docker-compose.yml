@@ -43,5 +43,66 @@ services:
       - --allow-root
       - --ServerApp.root_dir=/workspace
 
+  # Crée la base "airflow" (métadonnées) si elle n'existe pas encore.
+  # Les scripts docker-entrypoint-initdb.d ne tournent qu'au premier démarrage
+  # du volume : ce service one-shot marche aussi sur un volume déjà rempli.
+  airflow-init-db:
+    image: postgres:16
+    environment:
+      PGHOST: postgres
+      PGUSER: olist
+      PGDATABASE: olist
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Renseigne POSTGRES_PASSWORD dans .env}
+    command:
+      - sh
+      - -c
+      - echo "SELECT 'CREATE DATABASE airflow' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'airflow')\gexec" | psql -v ON_ERROR_STOP=1
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  airflow:
+    build:
+      context: .
+      dockerfile: Dockerfile.airflow
+    command: standalone
+    # Même UID que l'hôte pour pouvoir écrire/déplacer les fichiers de donnees/ et modeles/.
+    user: "${AIRFLOW_UID:-1000}:0"
+    ports:
+      - "127.0.0.1:8081:8080"
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://olist:${POSTGRES_PASSWORD:?Renseigne POSTGRES_PASSWORD dans .env}@postgres:5432/airflow
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      # Pas d'écran de connexion : acceptable en formation, jamais en production.
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "True"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False"
+      # Connexion utilisée par les DAG (conn_id = olist_postgres)
+      AIRFLOW_CONN_OLIST_POSTGRES: postgresql://olist:${POSTGRES_PASSWORD:?Renseigne POSTGRES_PASSWORD dans .env}@postgres:5432/olist
+      # Pour "import nettoyage" depuis les DAG
+      PYTHONPATH: /opt/airflow/src
+      # Chemins partagés, lisibles depuis les DAG via os.environ
+      OLIST_DONNEES_DIR: /opt/airflow/donnees
+      OLIST_MODELES_DIR: /opt/airflow/modeles
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./src:/opt/airflow/src
+      - ./modeles:/opt/airflow/modeles
+      - ./donnees:/opt/airflow/donnees
+      - airflow_logs:/opt/airflow/logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init-db:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8080/api/v2/monitor/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+
 volumes:
   postgres_data:
+  airflow_logs:
