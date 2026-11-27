@@ -126,14 +126,15 @@ services:
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False"
       # Connexion utilisée par les DAG (conn_id = olist_postgres)
       AIRFLOW_CONN_OLIST_POSTGRES: postgresql://olist:${POSTGRES_PASSWORD:?Renseigne POSTGRES_PASSWORD dans .env}@postgres:5432/olist
-      # Pour "import nettoyage" depuis les DAG
-      PYTHONPATH: /opt/airflow/src
+      # "import nettoyage" (src/) et "import olist_assets" (dags/) depuis les DAG
+      PYTHONPATH: /opt/airflow/src:/opt/airflow/dags
       # Chemins partagés, lisibles depuis les DAG via os.environ
       OLIST_DONNEES_DIR: /opt/airflow/donnees
       OLIST_MODELES_DIR: /opt/airflow/modeles
     volumes:
       - ./dags:/opt/airflow/dags
       - ./src:/opt/airflow/src
+      - ./sql:/opt/airflow/sql:ro
       - ./modeles:/opt/airflow/modeles
       - ./donnees:/opt/airflow/donnees
       - airflow_logs:/opt/airflow/logs

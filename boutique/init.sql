@@ -71,4 +71,10 @@ GRANT SELECT ON produits, categories, villes, articles, commandes,
                 mise_a_jour_donnees
       TO boutique;
 GRANT SELECT, INSERT ON comptes, commandes_boutique TO boutique;
+-- Segments : table créée par sql/segments.sql (src/amorcer_segmentation.py), peut-être pas encore là.
+DO $$ BEGIN
+    IF to_regclass('public.segments_clients') IS NOT NULL THEN
+        GRANT SELECT ON segments_clients TO boutique;
+    END IF;
+END $$;
 GRANT USAGE ON SEQUENCE comptes_id_compte_seq TO boutique;

@@ -667,3 +667,180 @@ seconde par tâche). À 500 fichiers toutes les 2 minutes, il faudrait plus de 3
 rapide (`os.scandir` : quelques ms pour 50 000 noms). Pour tenir ce volume, il faudrait étendre sur des **lots**
 (une tâche pour 500 fichiers, une connexion, `execute_values` ou `COPY`), et non sur des fichiers. On peut
 aussi passer à un déclenchement par événement (Asset, capteur) plutôt qu'à un intervalle fixe.
+
+## Demi-journée 1 — Étapes 6 et 7 (rattrapage) : indicateurs par client et premier clustering
+
+Prérequis du DAG des segments, qui n'avait pas encore été fait. Tout le calcul est dans `src/segmentation.py`,
+partagé par l'amorçage, le DAG incrémental et le futur réentraînement. Les tables sont dans `sql/segments.sql`.
+
+```
+python src/amorcer_segmentation.py explorer                       # k = 2..10
+python src/amorcer_segmentation.py entrainer --k 6 --publier --noms "…"
+```
+
+Le script se lance **dans le conteneur Airflow**, avec `OLIST_DSN="$AIRFLOW_CONN_OLIST_POSTGRES"`. Le
+conteneur jupyter a scikit-learn 1.9.1, Airflow a 1.7.2. Un modèle joblib n'est garanti que pour la version
+qui l'a écrit : on entraîne donc là où l'on fera les `predict`.
+
+**`indicateurs_clients`** (une ligne par personne, `id_personne` = `customer_unique_id`) : 94 993 personnes.
+Le périmètre est celui de `fait_ventes` : commandes ni annulées ni indisponibles, avec au moins un article.
+Les 1 122 autres personnes, qui n'ont que des commandes annulées, n'ont ni indicateurs ni segment.
+
+| Indicateur | Calcul | Dans le modèle |
+|---|---|---|
+| `recence_jours` | jours entre la dernière commande et la date de référence, au moins 0 | log1p |
+| `nb_commandes` | commandes valides | log1p |
+| `montant_total` | Σ (prix + port) | log1p |
+| `panier_moyen` | montant total / commandes | non (redondant : 97 % n'ont qu'une commande) |
+| `nb_articles_moyen` | articles par commande | log1p |
+| `echeances_moyennes` | nombre d'échéances moyen (paiement) | log1p, médiane si absent |
+| `note_moyenne` | note des avis | telle quelle, médiane si absente |
+
+**Date de référence** : 2018-09-03, la dernière commande valide du jeu Olist. Elle est enregistrée avec le
+modèle. Les commandes de la boutique (2026) donnent une récence de 0. Si la référence était `now()`, la
+récence des 95 000 personnes changerait chaque jour : on ne pourrait plus recalculer seulement les clients
+touchés. Faire avancer la référence est le travail du réentraînement (étape 4).
+
+**Choix de k** (StandardScaler puis KMeans, `n_init=10`, `random_state=42`, silhouette sur un échantillon fixe
+de 20 000 personnes) :
+
+| k | 2 | 3 | 4 | 5 | **6** | 7 | 8 | 9 | 10 |
+|---|---|---|---|---|---|---|---|---|---|
+| silhouette | 0,260 | 0,268 | 0,276 | 0,288 | **0,297** | 0,248 | 0,248 | 0,252 | 0,255 |
+| inertie (milliers) | 471 | 385 | 326 | 268 | **226** | 208 | 195 | 183 | 172 |
+
+On retient **k = 6** : c'est la meilleure silhouette, et l'inertie baisse beaucoup moins après (coude). k = 6
+est aussi le premier découpage qui isole les clients récents, le segment le plus utile pour agir.
+
+| Segment | Part | Récence (j) | Commandes | Montant total | Articles | Échéances | Note |
+|---|---|---|---|---|---|---|---|
+| 0 Récents | 14,4 % | 46 | 1,00 | 122 | 1,02 | 2,1 | 4,61 |
+| 1 Gros paniers à crédit | 21,0 % | 276 | 1,00 | 289 | 1,00 | 6,1 | 4,59 |
+| 2 Petits paniers comptant | 40,0 % | 292 | 1,00 | 90 | 1,00 | 1,4 | 4,62 |
+| 3 Fidèles | 3,0 % | 225 | 2,12 | 308 | 1,20 | 3,3 | 4,17 |
+| 4 Mécontents | 12,5 % | 253 | 1,00 | 154 | 1,00 | 2,8 | 1,50 |
+| 5 Paniers multi-articles | 9,1 % | 250 | 1,00 | 255 | 2,43 | 3,5 | 3,56 |
+
+Le paquet `modeles/segmentation_<version>.joblib` contient le scaler, le KMeans, les médianes d'imputation,
+la date de référence et les noms des segments. `modeles/modele_courant.json` désigne le modèle publié : il
+est réécrit par un renommage atomique, et c'est lui que lisent les DAG.
+
+## Demi-journée 3 — Étape 3 : le DAG des indicateurs et des segments
+
+```
+olist_ingestion_commandes ──traiter_fichier──► [commandes] ──► olist_indicateurs_segments ──► [segments]
+                                                    │                                            │
+                                                    └──────────────► olist_etoile ◄──────────────┘
+```
+
+Les deux assets sont déclarés dans `dags/olist_assets.py`. L'URI du sujet, `postgres://olist/commandes`, est
+**refusée** à l'import : le provider Postgres exige `postgres://hôte:port/base/schéma/table`. On utilise donc
+`postgres://postgres:5432/olist/public/commandes`.
+
+- `traiter_fichier` a `outlets=[COMMANDES]`, avec en `extra` le fichier et le nombre de lignes. Chaque tâche
+  qui réussit met à jour l'asset, y compris pour un fichier rejeté (la tâche réussit). Le DAG des segments
+  trouve alors une file vide et s'arrête tout de suite.
+- `olist_indicateurs_segments` : `schedule=[COMMANDES]`, `max_active_runs=1`.
+- `olist_etoile` : `schedule=(COMMANDES | SEGMENTS)`. Il tourne pour les nouvelles commandes, et une deuxième
+  fois quand les segments ont changé, pour les recopier dans `dim_client`.
+
+### Seulement les clients touchés : la file `personnes_a_recalculer`
+
+L'asset dit « les commandes ont changé », mais pas pour qui. Les `extra` des événements pourraient le dire.
+Ils se perdent pourtant si le DAG échoue ou est en pause, et il faudrait les fusionner. On a préféré une
+**file en base**. Dans la même transaction que la commande, l'ingestion fait
+`INSERT INTO personnes_a_recalculer … ON CONFLICT DO UPDATE SET version = version + 1`.
+
+1. `lire_file` (`@task.short_circuit`) lit les couples (personne, version). Si la file est vide, la suite est
+   sautée et l'asset `segments` n'est pas mis à jour.
+2. `calculer_indicateurs` refait le calcul SQL de `segmentation.py`, filtré sur ces personnes
+   (`id_personne = ANY(…)`), puis fait un upsert dans `indicateurs_clients`. Il ne touche jamais les 95 000.
+3. `attribuer_segments` charge le modèle publié et sa standardisation, fait `predict` sans réentraîner, met à
+   jour `segments_clients` et `historique_segments`, puis retire les personnes de la file **si leur version
+   n'a pas bougé**. Enfin il met à jour `mise_a_jour_donnees('indicateurs_segments')`, l'heure affichée en
+   haut du dashboard. Tout cela se fait dans une transaction.
+
+La version évite de perdre une commande arrivée pendant le calcul : sa personne garde une version plus grande,
+reste dans la file et sera recalculée au passage suivant. Si le DAG échoue, rien n'est retiré de la file : le
+passage suivant reprend tout.
+
+### Le modèle en étoile : `olist_etoile`
+
+`ajouter_dimensions` ──► `ajouter_faits` ──► `synchroniser_segments`
+
+- **Nouvelles lignes seulement** : une anti-jointure sur la clé primaire de `fait_ventes` donne les articles de
+  commandes valides absents des faits. La liste des commandes est figée par la première tâche : une commande
+  qui arrive pendant l'exécution sera traitée par la suivante, que son propre événement déclenche. L'`INSERT`
+  se termine par `ON CONFLICT (id_commande, numero_article) DO NOTHING` : relancer le DAG ne crée aucun
+  doublon (relancé à vide : 0 ligne).
+- Mêmes règles que le chargement initial, vérifiées sur les 112 101 lignes existantes :
+  - date = jour d'achat à São Paulo ;
+  - montant = prix + port ;
+  - en retard = jour de livraison > jour estimé (heure locale) ;
+  - paiement = type du plus gros montant, échelonné si plus d'une échéance.
+
+  Les clients de la boutique n'ont pas de géolocalisation propre : on prend le centre de leur code postal.
+
+**Pourquoi les dimensions d'abord ?** Un fait ne contient pas `id_client` mais `cle_client`, la clé de
+substitution de `dim_client`. Elle n'existe qu'une fois la ligne de dimension insérée. Les clés étrangères de
+`fait_ventes` refuseraient un fait sans dimension, et une jointure interne le perdrait en silence. Par
+sécurité, `ajouter_faits` échoue s'il reste un article de la liste non chargé.
+
+**Quand le segment change, que devient `dim_client` ?** Il y a deux choix :
+
+- **Type 1 (écraser)** : `dim_client.segment` porte le segment *actuel*. Le chiffre d'affaires par segment du
+  mois dernier est alors recalculé avec les segments d'aujourd'hui. Si 500 personnes sont passées de
+  « Récents » à « Fidèles », leurs achats du mois dernier comptent pour « Fidèles ». Le même rapport sur le
+  même mois donne donc un résultat différent d'un jour à l'autre, et plus encore après un réentraînement, où
+  les numéros changent.
+- **Type 2 (historiser)** : une ligne par période de validité, avec `date_debut` et `date_fin`. Les ventes du
+  mois dernier restent attribuées au segment qu'avait le client *au moment de l'achat*. Les rapports passés
+  ne bougent plus.
+
+Choix retenu : **type 1 dans `dim_client`, et l'historique de type 2 à côté, dans `historique_segments`**
+(personne, segment, version du modèle, `date_debut`, `date_fin`). Le dashboard affiche la répartition
+actuelle, la question la plus fréquente. Pour un rapport « tel qu'il était », on joint
+`fait_ventes → dim_client.id_personne → historique_segments` sur la date d'achat. Mettre le type 2 dans
+`dim_client` aurait été mal adapté ici : une ligne de `dim_client` est un `customer_id` Olist, donc **une
+commande**, alors que le segment se rapporte à la personne. Il aurait fallu dupliquer toutes les lignes d'une
+personne à chaque changement.
+
+### Essai
+
+1. **Rattrapage** : un lancement manuel de `olist_etoile` ajoute les 36 lignes de faits des commandes déjà
+   chargées par la boutique.
+2. **Robot** : 6 nouveaux clients et 30 commandes en 6 minutes, à 5 commandes par minute.
+
+| Vérification | Résultat |
+|---|---|
+| Déclenchement par asset | ingestion à 11:26:00 → `olist_indicateurs_segments` et `olist_etoile` (`asset_triggered__…`), tout est fini à 11:26:21 |
+| Recalcul limité aux clients touchés | 6 personnes de plus dans `indicateurs_clients` (94 993 → 94 999), file vide à la fin |
+| Les 6 clients du robot | commandes toutes dans `fait_ventes`, récence 0, segment « Fidèles » (3 à 6 commandes chacun) dans `segments_clients` et `dim_client` |
+| Changement de segment | un client est passé « Récents » (1re commande) → « Fidèles » (2e) : une période close et une ouverte dans `historique_segments` |
+| Délai commande → segment | 57 s en moyenne (17 s à 99 s), pour la dernière commande de chaque client |
+| Contrôle du chiffre d'affaires | `fait_ventes` = tables nettoyées = 15 750 063,64 |
+| Relance de `olist_etoile` | 112 170 lignes avant et après, même chiffre d'affaires : pas de doublon |
+| Heure en haut du dashboard | `mise_a_jour_donnees` : `ingestion_commandes` 11:32:07, `indicateurs_segments` 11:32:10, `etoile` 11:32:14 |
+
+La liste des clients de l'espace administrateur affiche maintenant le segment (`LEFT JOIN segments_clients`).
+Le droit de lecture est accordé à la boutique dans `boutique/init.sql`.
+
+### Questions
+
+**Le lien entre les DAG dans l'interface.** Il se voit dans *Assets* : `…/public/commandes` a pour producteur
+`olist_ingestion_commandes.traiter_fichier` et pour consommateurs `olist_indicateurs_segments` et
+`olist_etoile`. `…/public/segments_clients` va de `olist_indicateurs_segments` vers `olist_etoile`. Dans la
+liste des exécutions, les DAG consommateurs ont des `run_id` en `asset_triggered__…`, et leur
+planification affiche l'asset au lieu d'un cron.
+
+Chaque fichier traité met à jour l'asset, donc un lot de plusieurs fichiers peut déclencher plusieurs
+exécutions de suite. `max_active_runs=1` les met en file, et les suivantes trouvent peu ou rien à faire.
+
+**Un nouveau client du robot apparaît-il sur la carte avec un segment ?** Côté données, oui, et en moins de
+deux minutes. Son `dim_client` a une latitude et une longitude (centre de son code postal) et son segment.
+Les 6 clients de l'essai sont tous dans ce cas. Le dashboard actuel n'a toutefois pas encore de carte : il
+montre le chiffre d'affaires par État. La carte reste à faire (journée 4).
+
+Le client n'apparaît qu'**après sa première commande chargée**. Un compte inscrit qui n'a pas commandé n'a ni
+indicateurs, ni segment, ni ligne dans `dim_client`. Il apparaît sans segment (« — ») dans la liste des
+clients. C'est aussi le cas des 1 122 personnes historiques qui n'ont que des commandes annulées.

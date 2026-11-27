@@ -9,6 +9,10 @@ Toutes les 2 minutes, sans rattrapage, une exécution à la fois :
    seule transaction, puis déplacement vers traitees/AAAA-MM-JJ/ ou rejetees/ (+ raison) ;
 3. ``compte_rendu``     : fichiers traités, rejetés, lignes chargées, durée.
 
+``traiter_fichier`` met à jour l'asset ``commandes`` (outlets) : c'est ce qui déclenche
+olist_indicateurs_segments et olist_etoile. Dans la même transaction que la commande, la
+personne est inscrite dans ``personnes_a_recalculer`` : ses indicateurs seront recalculés.
+
 Idempotence : chaque INSERT a un ``ON CONFLICT DO NOTHING`` sur la clé primaire. Un fichier
 rechargé (recopié par erreur, ou rejoué après une panne entre le COMMIT et le déplacement)
 ne crée aucun doublon.
@@ -30,6 +34,7 @@ from airflow.sdk import Param, dag, get_current_context, task
 from airflow.sdk import TriggerRule
 
 import nettoyage as n
+from olist_assets import COMMANDES
 
 log = logging.getLogger(__name__)
 
@@ -173,6 +178,16 @@ def _python(v):
     return v.item() if hasattr(v, "item") else v
 
 
+# version + 1 si la personne est déjà dans la file : le DAG des segments saura qu'une commande
+# est arrivée pendant son calcul et ne la retirera pas de la file.
+SQL_A_RECALCULER = """
+    INSERT INTO personnes_a_recalculer (id_personne)
+    SELECT DISTINCT id_personne FROM clients WHERE id_client = ANY(%s)
+    ON CONFLICT (id_personne) DO UPDATE
+        SET version = personnes_a_recalculer.version + 1, depuis = now()
+"""
+
+
 def charger(conn, tables: dict[str, pd.DataFrame]) -> dict[str, int]:
     """Insère les quatre tables dans UNE transaction. Renvoie le nombre de lignes réellement ajoutées."""
     ajoutees = {}
@@ -187,6 +202,8 @@ def charger(conn, tables: dict[str, pd.DataFrame]) -> dict[str, int]:
                 for ligne in tables[table][cols_df].itertuples(index=False):
                     cur.execute(sql, [_python(v) for v in ligne])
                     ajoutees[table] += cur.rowcount
+            if ajoutees["commandes"]:  # nouvelle commande -> indicateurs de la personne à recalculer
+                cur.execute(SQL_A_RECALCULER, (list(tables["clients"].customer_id),))
     return ajoutees
 
 
@@ -228,7 +245,7 @@ def olist_ingestion_commandes():
         log.info("%d fichier(s) en attente traité(s) dans cette exécution", len(noms))
         return noms
 
-    @task(max_active_tis_per_dagrun=8, retries=2)
+    @task(max_active_tis_per_dagrun=8, retries=2, outlets=[COMMANDES])
     def traiter_fichier(nom: str) -> dict:
         from airflow.providers.postgres.hooks.postgres import PostgresHook
 
@@ -248,6 +265,7 @@ def olist_ingestion_commandes():
             conn.close()
         deplacer(chemin, TRAITEES / date_du_fichier(nom))
         lignes = sum(ajoutees.values())
+        get_current_context()["outlet_events"][COMMANDES].extra = {"fichier": nom, "lignes": lignes}
         log.info("%s chargé : %s", nom, ajoutees)
         return {"fichier": nom, "statut": "traité", "lignes": lignes, "detail": ajoutees}
 

@@ -109,11 +109,12 @@ def dashboard(request: Request, admin=Depends(admin_requis), conn=Depends(connex
 @router.get("/clients")
 def clients(request: Request, page: int = Query(1, ge=1, le=100_000), conn=Depends(connexion_db)):
     total = conn.execute("SELECT count(*) AS n FROM comptes WHERE role = 'client'").fetchone()["n"]
-    # Le segment viendra de segments_clients (DAG olist_indicateurs_segments) : colonne vide d'ici là.
+    # Segment écrit par le DAG olist_indicateurs_segments ; vide tant que la 1re commande n'est pas chargée.
     lignes = conn.execute(
-        """SELECT id_compte, nom, email, ville, etat, date_inscription, NULL AS segment
-           FROM comptes WHERE role = 'client'
-           ORDER BY date_inscription DESC, id_compte DESC
+        """SELECT c.id_compte, c.nom, c.email, c.ville, c.etat, c.date_inscription, s.nom_segment AS segment
+           FROM comptes c LEFT JOIN segments_clients s ON s.id_personne = c.id_personne
+           WHERE c.role = 'client'
+           ORDER BY c.date_inscription DESC, c.id_compte DESC
            LIMIT %s OFFSET %s""",
         (config.CLIENTS_PAR_PAGE, (page - 1) * config.CLIENTS_PAR_PAGE),
     ).fetchall()
