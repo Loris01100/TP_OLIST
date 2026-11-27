@@ -588,3 +588,82 @@ Limites connues, non corrigées :
 - **Pas de HTTPS** en local : le cookie n'a pas l'attribut `Secure` (`BOUTIQUE_HTTPS=true` l'active).
 - **Inscriptions** : aucune limite de débit. Le robot en dépend ; en production, il faudrait un captcha ou une
   limite.
+
+## Demi-journée 3 — Étape 2 : le DAG d'ingestion des commandes
+
+`dags/olist_ingestion_commandes.py` : toutes les 2 minutes (`*/2 * * * *`), `catchup=False`,
+`max_active_runs=1`.
+
+```
+lister_fichiers ──► traiter_fichier.expand(nom=…) ──► compte_rendu (trigger_rule=all_done)
+```
+
+- **lister_fichiers** : les fichiers de `donnees/entrantes/`, sauf ceux qui commencent par `.` ou finissent par
+  `.tmp` (écriture en cours côté boutique). Tri alphabétique = ordre chronologique, au plus `lot_max` fichiers
+  (paramètre, 500 par défaut).
+- **traiter_fichier** (une tâche par fichier, 8 en parallèle au plus) :
+  1. contrôles de forme : nom `commande_<AAAAMMJJ>T<HHMMSS>Z_<order_id>.csv`, CSV lisible et non vide,
+     exactement les 22 colonnes, `order_id` unique et identique à celui du nom ;
+  2. chaque table est reconstruite (ses colonnes, dédoublonnées), puis passe dans **la même fonction** que
+     l'historique : `nettoyer_commandes`, `nettoyer_clients`, `nettoyer_articles` (avec les `product_id` et
+     `seller_id` connus en base), `nettoyer_paiements`. Le DAG ne contient aucune règle de nettoyage ;
+  3. une seule ligne rejetée par le nettoyage et tout le fichier est refusé. Dernier contrôle :
+     paiement = Σ (prix + port), au centime près ;
+  4. chargement de `clients`, `commandes`, `articles`, `paiements` dans **une transaction** ;
+  5. puis seulement, déplacement vers `traitees/AAAA-MM-JJ/` (date de la commande). Un fichier invalide part
+     dans `rejetees/` avec `<fichier>.raison.txt`.
+- **compte_rendu** : fichiers en attente, traités, rejetés, en échec, lignes chargées, durée de l'exécution.
+  Écrit dans le journal de la tâche et ajouté à `donnees/comptes_rendus/ingestion_commandes.jsonl`. Met aussi
+  à jour `mise_a_jour_donnees` (`ingestion_commandes`). `all_done` : il tourne même si une tâche a échoué ou
+  s'il n'y avait aucun fichier.
+
+**Idempotence** : chaque `INSERT` se termine par `ON CONFLICT (<clé primaire>) DO NOTHING`. Le nombre de lignes
+chargées compte les lignes vraiment ajoutées (`rowcount`) : un fichier recopié donne « traité, 0 ligne ».
+**Atomicité** : `with conn:` de psycopg2 fait COMMIT si tout passe, ROLLBACK sinon. Le fichier ne bouge qu'après
+le COMMIT. Une erreur de base laisse le fichier dans `entrantes/`, et la tâche est relancée (2 essais).
+
+### Essai
+
+Robot à 5 commandes/min pendant 6 min, plus des fichiers anormaux déposés à la main :
+
+| Fichier envoyé | Résultat | Raison écrite |
+|---|---|---|
+| colonne `payment_value` supprimée | rejeté | `colonnes incorrectes : manquantes ['payment_value'], en trop []` |
+| un prix à `-10.00` | rejeté | `articles : prix nul ou négatif (1 ligne)` |
+| `product_id` inexistant | rejeté | `articles : produit inconnu (1 ligne)` |
+| `payment_value` à 1.00 | rejeté | `montant payé 1.00 différent de Σ(prix + port) = 56.63` |
+| État `XX` | rejeté | `client : État inconnu (1 ligne)` |
+| statut `teleportee` | rejeté | `commande : statut inconnu (1 ligne)` |
+| `order_id` différent de celui du nom | rejeté | `order_id [...] différent de celui du nom de fichier (...)` |
+| fichier vide | rejeté | `fichier vide` |
+| `notes_a_moi.txt` | rejeté | `nom de fichier inattendu` |
+| `.commande_en_cours.csv.tmp` | ignoré, laissé dans `entrantes/` | — |
+| copie d'un fichier déjà chargé | traité, 0 ligne ajoutée | toujours 1 article et 1 paiement pour cette commande |
+
+Les fichiers disparaissent de `entrantes/` en 2 minutes au plus. L'historique du client passe de « en cours de
+traitement » à « validée » à l'exécution suivante. Une exécution de 21 fichiers (12 bons, 9 rejetés) a pris
+8,5 s.
+
+### Questions
+
+**Airflow arrêté une heure.** La boutique n'en dépend pas : elle continue d'écrire ses fichiers (environ 300 à
+5 commandes/min) et les clients voient « en cours de traitement ». Au redémarrage, `catchup=False` ne lance
+pas 30 exécutions de retard mais une seule. Cela suffit, car la tâche ne regarde pas la date logique : elle
+prend **tout ce qui est dans le dossier**. Rien n'est perdu, il y a seulement du retard. Si Airflow s'arrête
+au milieu d'un fichier, la transaction est annulée et le fichier reste dans `entrantes/`. S'il s'arrête entre
+le COMMIT et le déplacement, le fichier est rejoué, et `ON CONFLICT` évite le doublon.
+
+**Deux exécutions en même temps.** `max_active_runs=1` l'empêche. Si cela arrivait quand même (deux
+schedulers, lancement manuel par un autre DAG…), les deux listeraient les mêmes fichiers. La base resterait
+juste : la clé primaire fait attendre le second `INSERT`, puis `DO NOTHING`. En revanche, le second
+`os.replace` échouerait (fichier déjà déplacé), et les comptes rendus compteraient le fichier deux fois. Pour
+le rendre sûr, il faudrait que chaque exécution « réserve » ses fichiers en les déplaçant d'abord dans un
+dossier `en_cours/<run_id>/` : le renommage étant atomique, un seul gagne.
+
+**50 000 fichiers.** `.expand` est limité à `max_map_length = 1024` tâches : sans limite, la tâche échouerait.
+D'où `lot_max` (500) : le retard est absorbé par lots, les plus anciens d'abord. Mais une tâche Airflow par
+fichier coûte cher (un processus, une connexion, des écritures dans la base d'Airflow : de l'ordre de la
+seconde par tâche). À 500 fichiers toutes les 2 minutes, il faudrait plus de 3 h. Lister le dossier, lui, reste
+rapide (`os.scandir` : quelques ms pour 50 000 noms). Pour tenir ce volume, il faudrait étendre sur des **lots**
+(une tâche pour 500 fichiers, une connexion, `execute_values` ou `COPY`), et non sur des fichiers. On peut
+aussi passer à un déclenchement par événement (Asset, capteur) plutôt qu'à un intervalle fixe.
