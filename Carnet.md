@@ -437,3 +437,154 @@ DataFrames (`pd.testing.assert_frame_equal` sur les 9 tables, dans le notebook).
 chaque fonction. Cela tient à la façon dont les règles sont écrites : une date vidée ne déclenche plus la règle, une
 ville normalisée reste la même, une date déjà en UTC n'est pas décalée une seconde fois. Le nettoyage complet prend
 environ 7 s (1,4 million de lignes, dont 1 million pour geolocation).
+
+## Demi-journée 2 — Étape 2 : inscription, connexion, catalogue, panier
+
+Le service `boutique` (FastAPI + uvicorn, gabarits Jinja) est dans `boutique/`, sur le port 8000.
+
+- **Mots de passe** : hachés en Argon2id (`pwdlib`), 10 caractères minimum, 128 maximum (pour qu'un mot de
+  passe géant ne bloque pas le serveur pendant le hachage).
+- **Session** : cookie signé (`SessionMiddleware`), HttpOnly, SameSite=Lax, valable 8 h. La clé vient de
+  `BOUTIQUE_SECRET_KEY` dans `.env`, et l'application refuse de démarrer si elle fait moins de 32 caractères.
+- **Validation** : modèles Pydantic. La ville et l'État passent par les **mêmes fonctions que le nettoyage**
+  (`nettoyage.normaliser_ville`, `nettoyage.ETATS_BR`), puis la ville doit exister dans cet État dans la table
+  `villes`. Le message dit où elle existe si l'État est faux (« Elle existe dans : AC, SP »). Le CEP est
+  accepté sur 5 ou 8 chiffres ; on ne garde que le préfixe à 5 chiffres, comme Olist.
+- **Catalogue** : table `produits` avec le prix de l'étape 5, 24 produits par page (1 373 pages). Les produits
+  Olist n'ont pas de nom : la recherche porte sur la catégorie (portugais ou anglais, sans accents) et sur la
+  référence.
+- **Panier** : dans la session, limité à 40 produits différents et 99 exemplaires par produit, pour tenir
+  dans un cookie de 4 Ko.
+- **SQL** : requêtes toujours paramétrées ; un pool de connexions (`psycopg_pool`) ouvert au démarrage.
+- **Droits** : dépendances `client_connecte` et `admin_requis` ; toutes les routes d'administration sont
+  dans un `APIRouter` qui déclare `admin_requis`. Un administrateur ne peut pas se connecter par la page
+  client, ni un client par la page d'administration.
+
+Piège rencontré : Starlette 1.x ne réécrit le cookie que si une clé de premier niveau de la session est
+réaffectée. Modifier `session["panier"][produit]` sur place ne faisait rien. On réaffecte toujours
+`session["panier"] = panier`.
+
+## Demi-journée 2 — Étape 3 : la commande et son fichier CSV
+
+Format décrit dans [docs/format_csv_commande.md](docs/format_csv_commande.md) : un fichier à plat, une ligne
+par unité achetée, avec les colonnes des fichiers Olist et les dates en heure de São Paulo. On a vérifié qu'un
+fichier de la boutique passe dans `nettoyer_commandes`, `nettoyer_clients`, `nettoyer_articles` et
+`nettoyer_paiements` **sans aucun rejet**, et que la date d'achat revient en UTC à l'heure exacte du nom du
+fichier (test `test_fichier_accepte_par_le_nettoyage`).
+
+Choix faits pour reconstruire la commande dans notre modèle :
+- `customer_id` est neuf à chaque commande et `customer_unique_id` est l'`id_personne` du compte, comme dans
+  Olist : une personne, plusieurs `customer_id`.
+- Le vendeur d'un article est celui qui a le plus vendu ce produit dans l'historique (`produits` n'a pas de
+  vendeur).
+- Le statut est `approved` : le paiement est simulé. Avec `created`, les nouvelles commandes seraient exclues
+  de `fait_ventes`, comme les 5 commandes `created` de l'historique, et n'apparaîtraient jamais sur le dashboard.
+
+**Comment la boutique sait qu'une commande est « en cours de traitement ».** La boutique tient son propre
+registre, `commandes_boutique` (`id_commande`, compte, fichier, montant, paiement). Ce n'est pas une table
+d'analyse. L'historique fait une **jointure externe** entre ce registre et la table `commandes`, que seul
+Airflow remplit :
+- la commande est dans `commandes` : on affiche son vrai statut (validée, expédiée, livrée…) ;
+- elle n'y est pas et son fichier est dans `donnees/rejetees/` : « rejetée » ;
+- sinon : « en cours de traitement ».
+
+Pourquoi ce choix plutôt que regarder si le fichier est encore dans `entrantes/` : c'est la base qui fait foi.
+Entre le déplacement du fichier et la fin du chargement, la commande n'est pas encore lisible, donc elle doit
+rester « en cours ». La boutique n'a pas non plus besoin d'écrire dans une table d'Airflow.
+
+Ordre des écritures : on insère dans le registre, on écrit le fichier (temporaire puis `os.replace`), puis on
+valide la transaction. Si l'écriture du fichier échoue, l'insertion est annulée. Il reste un cas : le fichier
+est écrit mais le `COMMIT` échoue. Airflow chargera alors une commande que le client ne voit pas dans son
+historique. Ce cas est rare, et il vaut mieux qu'une commande qui n'apparaît pas encore dans l'historique.
+
+## Demi-journée 2 — Étape 4 : l'espace administrateur et son dashboard
+
+Tous les indicateurs sont calculés sur `fait_ventes` et ses dimensions. La page s'affiche en **~320 ms** :
+mise à jour 17 ms, 20 dernières commandes 1 ms, chiffres clés 49 ms, CA par mois 177 ms, CA par État 52 ms.
+Ces temps restent sous la seconde, donc pas de table d'agrégats pour l'instant ; ce sera la piste si le
+volume grossit, et le DAG des indicateurs pourrait la rafraîchir.
+
+Pour les 20 dernières commandes, on choisit d'abord les 20 commandes les plus récentes par l'index sur
+`commandes.date_achat`, puis on agrège leurs lignes de faits. Sinon il faudrait regrouper et trier 112 000
+lignes de faits. `fait_ventes` n'a pas l'heure (seulement `cle_date`) : l'heure d'achat vient de `commandes`.
+
+| Élément | Question métier | Décision qu'il aide à prendre |
+|---|---|---|
+| Heure de mise à jour (en haut) | Les chiffres que je regarde sont-ils à jour ? | Faire confiance au dashboard ou attendre ; repérer une chaîne en panne (une heure qui n'avance plus). Lue dans `mise_a_jour_donnees`, que les DAG rempliront ; à défaut, la date de la dernière vente. |
+| Les 20 dernières commandes | Que se vend-il en ce moment, où, et comment est-ce payé ? | Réagir vite à une anomalie (commande énorme, région inhabituelle, rafale de boletos) ; vérifier qu'une commande passée est bien arrivée. |
+| Chiffre d'affaires, nombre de commandes, panier moyen | Combien vend-on, et combien par commande ? | Fixer et suivre des objectifs ; juger une promotion (le panier moyen monte-t-il ?). |
+| Part d'articles livrés en retard | Tient-on la promesse de livraison ? | Relancer les vendeurs ou les transporteurs, revoir la date estimée affichée. |
+| CA des 12 derniers mois | Les ventes montent-elles ou baissent-elles ? Y a-t-il une saison ? | Prévoir les stocks et les campagnes ; repérer un mois anormal. |
+| Top 10 des États | Où sont nos clients ? | Où concentrer le marketing et la logistique ; où ouvrir un entrepôt. |
+
+**EXPLAIN ANALYZE : chiffre d'affaires par mois et par État** (même résultat des deux côtés :
+15 735 527,03 R$, commandes hors `canceled`, `unavailable` et `created`). Temps médian sur 5 exécutions, cache
+chaud :
+
+| Requête | Temps | Plan |
+|---|---|---|
+| Tables nettoyées : `commandes` ⋈ `articles` ⋈ `clients`, mois calculé par `to_char(date_achat AT TIME ZONE 'America/Sao_Paulo')` | **≈ 230 ms** | deux jointures par hachage, puis un **tri sur disque** (external merge, 2 × 1,9 Mo) des 112 000 lignes avant le regroupement |
+| Modèle en étoile : `fait_ventes` ⋈ `dim_date` ⋈ `dim_client`, mois lu dans `dim_date.annee_mois` | **≈ 75 ms** | jointures par hachage puis regroupement en mémoire (HashAggregate, 465 Ko), sans tri |
+
+Le modèle en étoile est 3 fois plus rapide :
+- le mois est déjà calculé dans `dim_date`, alors que l'autre requête appelle `to_char` avec un changement de
+  fuseau sur chaque ligne ;
+- la table de faits est étroite (des clés entières et des montants), là où les tables nettoyées portent des
+  clés texte de 32 caractères ;
+- le montant est déjà calculé (`montant` = prix + port), et le filtre des statuts a été appliqué une fois
+  pour toutes au chargement.
+
+## Demi-journée 2 — Étape 5 : le robot de trafic et les tests de sécurité
+
+`src/robot_clients.py` (bibliothèque `requests`, une session par client) inscrit les clients, se connecte,
+parcourt le catalogue, remplit le panier et commande, uniquement par HTTP.
+
+```bash
+python src/robot_clients.py --clients 20 --commandes-par-minute 5 [--duree 15] [--commandes 50]
+                            [--part-anormaux 0.05] [--graine 42] [--url http://localhost:8000]
+```
+
+Tirages réalistes, à partir des CSV bruts de `data/` :
+- **ville** : celle d'un client Olist tiré au hasard, donc pondérée comme dans le jeu (São Paulo en tête) ;
+- **catégorie** : fréquence des catégories dans `order_items` ;
+- **nombre de produits et quantité** : distribution des commandes Olist ;
+- **paiement et échéances** : distribution des paiements Olist (carte de débit comptée comme carte en 1 fois,
+  `not_defined` ignoré).
+
+Comportements anormaux (part réglable) :
+- **gros panier** : 40 produits × 20 à 99 exemplaires, soit jusqu'à 3 960 lignes dans le fichier ;
+- **ville inconnue** : la boutique doit refuser l'inscription. Le robot compte une anomalie si elle accepte ;
+- **panier abandonné** : panier rempli, puis déconnexion.
+
+Essai : 5 clients, 15 commandes à 60/min avec 40 % d'anomalies. Résultat : 15 commandes, 2 gros paniers
+(2 440 et 3 240 lignes), 3 paniers abandonnés, 1 ville inconnue refusée, aucune erreur. `POST /commande`
+répond en 26 ms en moyenne et 81 ms au pire.
+
+**Tests de sécurité** : automatisés dans `tests/test_boutique_http.py` (36 tests, lancés par
+`docker compose exec jupyter pytest tests/`).
+
+| Test | Constat avant | Correction |
+|---|---|---|
+| Injection SQL dans la connexion (`' OR '1'='1' --`) et dans la recherche (`%' OR 1=1 --`) | refusée : requêtes paramétrées | — ; en plus, `%` et `_` sont échappés dans le `LIKE` de la recherche |
+| XSS : nom `<script>alert(1)</script>` | échappé par Jinja (menu, liste des clients) | ajout d'une **Content-Security-Policy** stricte (pas de script, pas de style en ligne), `X-Frame-Options: DENY`, `nosniff` |
+| Cookie de session modifié ou forgé avec `role: admin` | rejeté : signature invalide | — |
+| Prix modifié par le navigateur (`price=0.01` dans le formulaire) | ignoré : prix relus en base à la commande | — |
+| Quantité négative, énorme ou non numérique ; produit inexistant | 422 / 404 | — |
+| Accès croisé : un client voit-il les commandes d'un autre ? | non : l'historique filtre sur le compte de la session | — |
+| Client sur `/admin`, admin sur `/panier`, admin par la page client | 403 / 401 | — |
+| Redirection après connexion vers `//site-pirate.example` | refusée : on n'accepte qu'un chemin local | — |
+| **Force brute** sur un mot de passe | **aucune limite** | 5 échecs par e-mail (100 par adresse IP) en 15 min : réponse 429, même avec le bon mot de passe |
+| **CSRF** : formulaire posté depuis un autre site | bloqué par SameSite=Lax dans les navigateurs récents seulement | refus (403) de tout POST dont l'en-tête `Origin` n'est pas la boutique |
+| **Droits en base** : que peut faire la boutique si elle est compromise ? | elle se connectait avec `olist`, **propriétaire de toutes les tables** | rôle PostgreSQL `boutique` créé par `boutique-init-db` : lecture des tables d'analyse, lecture + insertion dans `comptes` et `commandes_boutique`, rien d'autre (test : `DELETE`, `UPDATE`, `DROP`, `CREATE` refusés) |
+| Énumération des comptes à la connexion | même message et même temps de réponse (hachage factice si l'e-mail n'existe pas) | — |
+| Documentation de l'API (`/docs`, `/openapi.json`) | désactivée | — |
+
+Limites connues, non corrigées :
+- **Session après déconnexion** : un cookie signé copié avant la déconnexion reste valable jusqu'à son
+  expiration (8 h), car le serveur ne garde pas de liste des sessions. Il faudrait des sessions côté serveur
+  ou un compteur de version par compte.
+- **Limiteur en mémoire** : il est remis à zéro au redémarrage et ne fonctionne qu'avec un seul processus
+  uvicorn.
+- **Pas de HTTPS** en local : le cookie n'a pas l'attribut `Secure` (`BOUTIQUE_HTTPS=true` l'active).
+- **Inscriptions** : aucune limite de débit. Le robot en dépend ; en production, il faudrait un captcha ou une
+  limite.

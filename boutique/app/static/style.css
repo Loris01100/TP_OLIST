@@ -94,3 +94,16 @@ th { font-size: .85rem; color: var(--discret); font-weight: 600; }
   .categories ul { max-height: 180px; }
   .compte { margin-left: 0; }
 }
+
+.maj { margin: 0 0 16px; padding: 10px 14px; background: var(--surface); border: 1px solid var(--bord); border-radius: 6px; }
+.deux-colonnes { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 32px; margin-top: 24px; }
+.barres { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+.barres li { display: grid; grid-template-columns: 70px 1fr 120px; gap: 10px; align-items: center; font-size: .9rem; }
+.barres svg { width: 100%; height: 14px; }
+.barres rect { fill: var(--accent); }
+.barres .valeur { text-align: right; font-variant-numeric: tabular-nums; }
+.statut { white-space: nowrap; }
+.statut.attente { color: #8a5a00; }
+.statut.rejet { color: var(--erreur); }
+.paiement { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; justify-content: flex-end; margin-top: 16px; }
+.paiement label { display: flex; flex-direction: column; font-size: .9rem; }

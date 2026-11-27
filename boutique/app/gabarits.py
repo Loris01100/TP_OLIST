@@ -1,6 +1,7 @@
 """Gabarits Jinja, filtres d'affichage et messages flash."""
 from decimal import Decimal
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from fastapi import Request
 from fastapi.templating import Jinja2Templates
@@ -44,4 +45,5 @@ def nb_articles(request: Request) -> int:
 
 
 templates.env.filters.update(brl=brl, lisible=lisible, poids=poids)
-templates.env.globals.update(messages=messages, nb_articles=nb_articles, config=config)
+templates.env.globals.update(messages=messages, nb_articles=nb_articles, config=config,
+                             fuseau=ZoneInfo("America/Sao_Paulo"))

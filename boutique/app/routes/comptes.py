@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse
 from pydantic import ValidationError
 
+from .. import limiteur
 from ..db import connexion_db
 from ..gabarits import flash, templates
 from ..modeles import ETATS, Connexion, Inscription, erreurs_en_francais
@@ -93,19 +94,40 @@ def page_connexion(request, *, admin: bool, email="", erreur=None, suivant="", s
     )
 
 
-def authentifier(conn, email: str, mot_de_passe: str, role: str) -> dict | None:
-    """Renvoie le compte si l'e-mail, le mot de passe et le rôle conviennent, sinon None."""
+class EchecConnexion(Exception):
+    def __init__(self, message: str, status_code: int):
+        self.message, self.status_code = message, status_code
+
+
+def authentifier(request: Request, conn, email: str, mot_de_passe: str, role: str) -> dict:
+    """Renvoie le compte si l'e-mail, le mot de passe et le rôle conviennent.
+
+    Lève EchecConnexion sinon, avec un message qui ne dit pas si l'e-mail existe.
+    Après trop d'échecs pour un même e-mail (ou une même adresse IP), on refuse pendant
+    un quart d'heure, même avec le bon mot de passe.
+    """
+    cle_email = email.strip().lower()
+    cle_ip = request.client.host if request.client else "?"
+    if limiteur.par_email.bloque(cle_email) or limiteur.par_ip.bloque(cle_ip):
+        raise EchecConnexion("Trop de tentatives ratées : réessayez dans 15 minutes.", 429)
+    compte = None
     try:
         donnees = Connexion(email=email, mot_de_passe=mot_de_passe)
     except ValidationError:
-        return None
-    compte = conn.execute(
-        "SELECT id_compte, email, nom, role, mot_de_passe FROM comptes WHERE lower(email) = %s",
-        (donnees.email,),
-    ).fetchone()
-    ok = verifier(donnees.mot_de_passe, compte["mot_de_passe"] if compte else None)
-    if not ok or compte["role"] != role:
-        return None
+        donnees = None
+    if donnees is not None:
+        compte = conn.execute(
+            "SELECT id_compte, email, nom, role, mot_de_passe FROM comptes WHERE lower(email) = %s",
+            (donnees.email,),
+        ).fetchone()
+        ok = verifier(donnees.mot_de_passe, compte["mot_de_passe"] if compte else None)
+        if not ok or compte["role"] != role:
+            compte = None
+    if compte is None:
+        limiteur.par_email.echec(cle_email)
+        limiteur.par_ip.echec(cle_ip)
+        raise EchecConnexion("E-mail ou mot de passe incorrect.", 401)
+    limiteur.par_email.oublier(cle_email)
     return compte
 
 
@@ -122,10 +144,11 @@ def connexion(
     suivant: str = Form(""),
     conn=Depends(connexion_db),
 ):
-    compte = authentifier(conn, email, mot_de_passe, "client")
-    if compte is None:
+    try:
+        compte = authentifier(request, conn, email, mot_de_passe, "client")
+    except EchecConnexion as e:
         return page_connexion(request, admin=False, email=email, suivant=suivant,
-                              erreur="E-mail ou mot de passe incorrect.", status_code=401)
+                              erreur=e.message, status_code=e.status_code)
     ouvrir_session(request, compte)
     return RedirectResponse(suivant_sur(suivant, "/catalogue"), status_code=303)
 

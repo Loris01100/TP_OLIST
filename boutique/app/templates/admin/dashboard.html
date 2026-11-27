@@ -1,13 +1,65 @@
 {% extends "base.html" %}
 {% block titre %}Dashboard — Administration{% endblock %}
-{% block contenu %}
-<h1>Dashboard</h1>
-<p class="discret">Connecté en tant que {{ admin.email }}</p>
-<nav class="onglets"><a href="/admin" class="actif">Dashboard</a> <a href="/admin/clients">Clients</a></nav>
-<ul class="tuiles">
-  <li><span class="valeur">{{ chiffres.comptes_clients }}</span> comptes clients de la boutique</li>
-  <li><span class="valeur">{{ "{:,}".format(chiffres.produits).replace(",", " ") }}</span> produits</li>
-  <li><span class="valeur">{{ "{:,}".format(chiffres.commandes).replace(",", " ") }}</span> commandes en base</li>
+{% macro barres(lignes, cle, max_valeur) -%}
+<ul class="barres">
+  {% for l in lignes %}
+    <li>
+      <span class="etiquette">{{ l[cle] }}</span>
+      <svg viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true">
+        <rect width="{{ (l.ca / max_valeur * 100) | round(2) }}" height="10" rx="1"/>
+      </svg>
+      <span class="valeur">{{ l.ca | brl }}</span>
+    </li>
+  {% endfor %}
 </ul>
-<p class="discret">Les 20 dernières commandes et l'heure de mise à jour des données arrivent à l'étape 4.</p>
+{%- endmacro %}
+{% block contenu %}
+<p class="maj">
+  Données mises à jour le
+  <strong>{% if maj.date_maj %}{{ maj.date_maj.astimezone(fuseau).strftime('%d/%m/%Y à %H:%M:%S') }}{% else %}— (aucune mise à jour automatique pour l'instant, données historiques){% endif %}</strong>
+  <span class="discret">· heure de Brasília · dernière vente : {{ maj.dernier_jour.strftime('%d/%m/%Y') if maj.dernier_jour else '—' }}</span>
+</p>
+<h1>Dashboard</h1>
+<nav class="onglets"><a href="/admin" class="actif">Dashboard</a> <a href="/admin/clients">Clients</a></nav>
+
+<ul class="tuiles">
+  <li><span class="valeur">{{ chiffres.ca | brl }}</span> chiffre d'affaires (articles + port)</li>
+  <li><span class="valeur">{{ "{:,}".format(chiffres.commandes).replace(",", " ") }}</span> commandes vendues</li>
+  <li><span class="valeur">{{ chiffres.panier_moyen | brl }}</span> panier moyen</li>
+  <li><span class="valeur">{{ "%.1f" | format((chiffres.part_retard or 0) * 100) }} %</span> d'articles livrés en retard</li>
+</ul>
+
+<section>
+  <h2>Les 20 dernières commandes</h2>
+  <div class="table-defilante">
+  <table>
+    <thead><tr><th>Date (Brasília)</th><th>Commande</th><th>Client</th><th>Paiement</th><th>Articles</th><th>Montant</th><th>Statut</th></tr></thead>
+    <tbody>
+    {% for c in dernieres %}
+      <tr>
+        <td>{{ c.date_locale.strftime('%d/%m/%Y %H:%M:%S') }}</td>
+        <td><code>{{ c.id_commande[:8] }}</code></td>
+        <td>{{ c.ville }} ({{ c.etat }})</td>
+        <td>{{ c.paiement }}</td>
+        <td>{{ c.nb_articles }}</td>
+        <td>{{ c.montant | brl }}</td>
+        <td>{{ c.statut }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<div class="deux-colonnes">
+  <section>
+    <h2>Chiffre d'affaires des 12 derniers mois</h2>
+    {{ barres(ca_mois, 'annee_mois', ca_mois_max) }}
+  </section>
+  <section>
+    <h2>Les 10 États qui rapportent le plus</h2>
+    {{ barres(ca_etat, 'etat', ca_etat_max) }}
+  </section>
+</div>
+<p class="discret">Page calculée en {{ duree_ms | round | int }} ms, sur le modèle en étoile (fait_ventes).</p>
 {% endblock %}

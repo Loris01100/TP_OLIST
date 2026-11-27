@@ -38,7 +38,21 @@
   <dt>Livraison</dt><dd>{{ total_port | brl }}</dd>
   <dt>Total</dt><dd class="prix">{{ total | brl }}</dd>
 </dl>
-<p><button type="button" disabled title="Arrive à l'étape 3">Commander (étape 3)</button></p>
+<form method="post" action="/commande" class="paiement">
+  <label>Paiement
+    <select name="type_paiement" required>
+      <option value="credit_card">Carte bancaire</option>
+      <option value="boleto">Boleto</option>
+      <option value="voucher">Bon d'achat</option>
+    </select>
+  </label>
+  <label>Échéances (carte)
+    <select name="echeances">
+      {% for n in range(1, config.ECHEANCES_MAX + 1) %}<option value="{{ n }}">{{ n }} fois</option>{% endfor %}
+    </select>
+  </label>
+  <button type="submit">Commander</button>
+</form>
 {% else %}
 <p>Votre panier est vide. <a href="/catalogue">Parcourir le catalogue</a></p>
 {% endif %}

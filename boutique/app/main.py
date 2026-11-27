@@ -2,19 +2,19 @@
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import RedirectResponse
+from fastapi.responses import PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import config
-from .db import creer_pool, initialiser_schema
+from .db import creer_pool
 from .gabarits import templates
-from .routes import admin, catalogue, comptes, panier
+from .routes import admin, catalogue, commandes, comptes, panier
 from .securite import hacher
 
 log = logging.getLogger("boutique")
@@ -38,7 +38,6 @@ def creer_admin_initial(pool) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     pool = creer_pool()  # un seul pool pour toute la vie de l'application
-    initialiser_schema(pool)
     creer_admin_initial(pool)
     with pool.connection() as conn:
         app.state.categories = conn.execute(
@@ -64,10 +63,34 @@ app.add_middleware(
     https_only=config.HTTPS,
 )  # Starlette pose toujours le cookie en HttpOnly
 
+# En-têtes de sécurité, et refus des formulaires postés depuis un autre site (CSRF).
+# SameSite=Lax suffit déjà dans les navigateurs récents ; ce contrôle en est une seconde ligne.
+EN_TETES_SECURITE = {
+    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self'; "
+                               "form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "same-origin",
+}
+
+
+@app.middleware("http")
+async def securite_http(request: Request, call_next):
+    if request.method == "POST":
+        origine = request.headers.get("origin")
+        if origine and urlsplit(origine).netloc != request.headers.get("host"):
+            return PlainTextResponse("Formulaire refusé : envoyé depuis un autre site.", status_code=403)
+    reponse = await call_next(request)
+    for nom, valeur in EN_TETES_SECURITE.items():
+        reponse.headers.setdefault(nom, valeur)
+    return reponse
+
+
 app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
 app.include_router(catalogue.router)
 app.include_router(comptes.router)
 app.include_router(panier.router)
+app.include_router(commandes.router)
 app.include_router(admin.public)
 app.include_router(admin.router)
 

@@ -1,6 +1,4 @@
 """Pool de connexions PostgreSQL, ouvert une seule fois au démarrage."""
-from pathlib import Path
-
 from fastapi import Request
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
@@ -19,12 +17,6 @@ def creer_pool() -> ConnectionPool:
     )
     pool.open(wait=True, timeout=30)
     return pool
-
-
-def initialiser_schema(pool: ConnectionPool) -> None:
-    sql = (Path(__file__).parent / "schema.sql").read_text()
-    with pool.connection() as conn:
-        conn.execute(sql)
 
 
 def connexion_db(request: Request):

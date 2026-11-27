@@ -27,6 +27,8 @@ services:
       PGDATABASE: olist
       PGUSER: olist
       PGPASSWORD: ${POSTGRES_PASSWORD:?Renseigne POSTGRES_PASSWORD dans .env}
+      # Pour tests/test_boutique_http.py lancé depuis ce conteneur
+      BOUTIQUE_URL: http://boutique:8000
     volumes:
       - .:/workspace
       - ./data:/workspace/data:ro
@@ -52,18 +54,40 @@ services:
       PGHOST: postgres
       PGPORT: "5432"
       PGDATABASE: olist
-      PGUSER: olist
-      PGPASSWORD: ${POSTGRES_PASSWORD:?Renseigne POSTGRES_PASSWORD dans .env}
+      # Rôle à droits minimaux créé par boutique-init-db (pas le propriétaire "olist")
+      PGUSER: boutique
+      PGPASSWORD: ${BOUTIQUE_DB_PASSWORD:?Renseigne BOUTIQUE_DB_PASSWORD dans .env}
       BOUTIQUE_SECRET_KEY: ${BOUTIQUE_SECRET_KEY:?Renseigne BOUTIQUE_SECRET_KEY dans .env}
       BOUTIQUE_ADMIN_EMAIL: ${BOUTIQUE_ADMIN_EMAIL:-}
       BOUTIQUE_ADMIN_MOT_DE_PASSE: ${BOUTIQUE_ADMIN_MOT_DE_PASSE:-}
       # Pour "import nettoyage" : mêmes règles (États, villes) que le nettoyage de l'historique
       PYTHONPATH: /opt/olist/src
+      BOUTIQUE_DOSSIER_DONNEES: /opt/olist/donnees
+    # Même UID que l'hôte et qu'Airflow pour partager donnees/
+    user: "${AIRFLOW_UID:-1000}"
     volumes:
       - ./src:/opt/olist/src:ro
+      - ./donnees:/opt/olist/donnees
+    depends_on:
+      boutique-init-db:
+        condition: service_completed_successfully
+
+  # Tables de la boutique et rôle PostgreSQL "boutique" (idempotent, relancé à chaque démarrage)
+  boutique-init-db:
+    image: postgres:16
+    environment:
+      PGHOST: postgres
+      PGUSER: olist
+      PGDATABASE: olist
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Renseigne POSTGRES_PASSWORD dans .env}
+      BOUTIQUE_DB_PASSWORD: ${BOUTIQUE_DB_PASSWORD:?Renseigne BOUTIQUE_DB_PASSWORD dans .env}
+    volumes:
+      - ./boutique/init.sql:/init.sql:ro
+    command: ["sh", "-c", "psql -q -v mdp_boutique=\"$$BOUTIQUE_DB_PASSWORD\" -f /init.sql"]
     depends_on:
       postgres:
         condition: service_healthy
+    restart: "no"
 
   # Crée la base "airflow" (métadonnées) si elle n'existe pas encore.
   # Les scripts docker-entrypoint-initdb.d ne tournent qu'au premier démarrage

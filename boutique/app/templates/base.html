@@ -18,6 +18,7 @@
   <nav class="compte">
     {% if role == 'client' %}
       <a href="/panier">Panier ({{ nb_articles(request) }})</a>
+      <a href="/mes-commandes">Mes commandes</a>
       <span class="nom">{{ request.session.get('nom') }}</span>
       <form method="post" action="/deconnexion"><button class="lien">Déconnexion</button></form>
     {% elif role == 'admin' %}

@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% from "_macros.html" import pagination %}
+{% block titre %}Mes commandes — Boutique Olist{% endblock %}
+{% block contenu %}
+<h1>Mes commandes</h1>
+{% if commandes %}
+<div class="table-defilante">
+<table>
+  <thead><tr><th>Date (Brasília)</th><th>Commande</th><th>Articles</th><th>Montant</th><th>Paiement</th><th>Statut</th></tr></thead>
+  <tbody>
+  {% for c in commandes %}
+    <tr>
+      <td>{{ c.date_locale.strftime('%d/%m/%Y %H:%M') }}</td>
+      <td><code>{{ c.id_commande[:8] }}</code></td>
+      <td>{{ c.nb_articles }}</td>
+      <td>{{ c.montant | brl }}</td>
+      <td>{% if c.type_paiement == 'credit_card' %}carte en {{ c.echeances }} fois{% elif c.type_paiement == 'boleto' %}boleto{% else %}bon d'achat{% endif %}</td>
+      <td class="statut {{ 'attente' if c.statut_affiche == 'en cours de traitement' else ('rejet' if c.statut_affiche == 'rejetée' else '') }}">{{ c.statut_affiche }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{{ pagination(request, page, nb_pages) }}
+{% else %}
+<p>Vous n'avez pas encore passé de commande. <a href="/catalogue">Parcourir le catalogue</a></p>
+{% endif %}
+{% endblock %}

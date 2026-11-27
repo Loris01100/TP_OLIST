@@ -1,5 +1,6 @@
 """Modèles Pydantic des données reçues par la boutique."""
 import re
+from typing import Literal
 
 from nettoyage import ETATS_BR, normaliser_ville  # mêmes règles que pour l'historique
 from pydantic import BaseModel, EmailStr, Field, ValidationError, ValidationInfo, field_validator
@@ -96,3 +97,15 @@ def erreurs_en_francais(exc: ValidationError) -> dict[str, str]:
             message = e["msg"].removeprefix("Value error, ")
         erreurs.setdefault(champ, message)
     return erreurs
+
+
+class Paiement(BaseModel):
+    """Choix du paiement : carte en 1 à 10 échéances, boleto ou bon d'achat (voucher)."""
+    type_paiement: Literal["credit_card", "boleto", "voucher"]
+    echeances: int = Field(1, ge=1, le=config.ECHEANCES_MAX)
+
+    @field_validator("echeances")
+    @classmethod
+    def une_seule_hors_carte(cls, v: int, info: ValidationInfo) -> int:
+        # boleto et bon d'achat se règlent en une fois (comme dans Olist)
+        return v if info.data.get("type_paiement") == "credit_card" else 1

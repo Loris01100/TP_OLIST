@@ -44,7 +44,8 @@ def _compte_courant(request: Request, conn) -> dict:
     if id_compte is None:
         raise HTTPException(401, "Connectez-vous pour continuer.")
     compte = conn.execute(
-        "SELECT id_compte, email, nom, role, ville, etat FROM comptes WHERE id_compte = %s",
+        """SELECT id_compte, email, nom, role, id_personne, code_postal, ville, etat
+           FROM comptes WHERE id_compte = %s""",
         (id_compte,),
     ).fetchone()
     if compte is None:  # compte supprimé entre-temps

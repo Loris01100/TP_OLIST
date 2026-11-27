@@ -9,3 +9,4 @@ email-validator>=2.2
 # pour importer src/nettoyage.py (mêmes règles que le nettoyage de l'historique)
 pandas>=2.2
 numpy>=1.26
+tzdata
