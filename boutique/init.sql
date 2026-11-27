@@ -1,6 +1,22 @@
 -- Exécuté par le service boutique-init-db (en tant que propriétaire "olist") à chaque démarrage.
 -- Idempotent : peut être relancé sans rien casser.
 \set ON_ERROR_STOP on
+SET client_min_messages = warning;  -- pas de NOTICE « already exists, skipping » à chaque démarrage
+
+-- La boutique lit les tables d'analyse : elles doivent avoir été chargées avant (demi-journée 1, étape 5).
+DO $$
+DECLARE manquantes text;
+BEGIN
+    SELECT string_agg(t, ', ') INTO manquantes
+    FROM unnest(ARRAY['produits', 'categories', 'villes', 'articles', 'commandes', 'fait_ventes',
+                      'dim_client', 'dim_date', 'dim_produit', 'dim_paiement', 'dim_vendeur']) AS t
+    WHERE to_regclass('public.' || t) IS NULL;
+    IF manquantes IS NOT NULL THEN
+        RAISE EXCEPTION 'Tables d''analyse absentes de la base olist : %', manquantes
+            USING HINT = 'Chargez d''abord les données nettoyées et le modèle en étoile '
+                         '(notebooks/04_donnees_finales.ipynb), puis relancez : docker compose up -d boutique';
+    END IF;
+END $$;
 
 -- Rôle de connexion de la boutique : droits minimaux (voir la fin du fichier)
 SELECT 'CREATE ROLE boutique LOGIN'
