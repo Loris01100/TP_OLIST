@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block titre %}{{ 'Administration' if admin else 'Connexion' }} — Boutique Olist{% endblock %}
+{% block contenu %}
+<form method="post" action="{{ '/admin/connexion' if admin else '/connexion' }}" class="formulaire">
+  <h1>{{ 'Connexion administrateur' if admin else 'Connexion' }}</h1>
+  {% if erreur %}<p class="message erreur">{{ erreur }}</p>{% endif %}
+  <input type="hidden" name="suivant" value="{{ suivant }}">
+  <label for="email">Adresse e-mail</label>
+  <input id="email" name="email" type="email" value="{{ email }}" autocomplete="username" required>
+  <label for="mot_de_passe">Mot de passe</label>
+  <input id="mot_de_passe" name="mot_de_passe" type="password" autocomplete="current-password" required>
+  <button type="submit">Se connecter</button>
+  {% if not admin %}<p class="discret">Pas encore de compte ? <a href="/inscription">S'inscrire</a></p>{% endif %}
+</form>
+{% endblock %}

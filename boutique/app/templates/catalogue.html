@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% from "_macros.html" import photo, pagination %}
+{% block titre %}{{ (categorie | lisible) or 'Catalogue' }} — Boutique Olist{% endblock %}
+{% block contenu %}
+<div class="catalogue">
+  <aside class="categories">
+    <h2>Catégories</h2>
+    <ul>
+      <li><a href="/catalogue" {% if not categorie %}class="actif"{% endif %}>Toutes</a></li>
+      {% for c in categories %}
+        <li><a href="/catalogue?categorie={{ c.categorie | urlencode }}"
+               {% if c.categorie == categorie %}class="actif"{% endif %}>
+          {{ c.categorie | lisible }} <small>{{ c.nb }}</small></a></li>
+      {% endfor %}
+    </ul>
+  </aside>
+
+  <section>
+    <h1>{{ (categorie | lisible) or 'Tous les produits' }}</h1>
+    <p class="discret">
+      {{ "{:,}".format(total).replace(",", " ") }} produit{{ 's' if total > 1 }}
+      {% if q %} pour « {{ q }} »{% endif %}
+    </p>
+
+    {% if produits %}
+      <ul class="grille">
+        {% for p in produits %}
+          <li class="carte">
+            <a href="/produit/{{ p.id_produit }}">
+              {{ photo(p) }}
+              <span class="titre">{{ p.categorie | lisible }}</span>
+              <span class="ref">réf. {{ p.id_produit[:8] }}</span>
+              <span class="prix">{{ p.prix | brl }}</span>
+            </a>
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <p>Aucun produit ne correspond.</p>
+    {% endif %}
+
+    {{ pagination(request, page, nb_pages) }}
+  </section>
+</div>
+{% endblock %}

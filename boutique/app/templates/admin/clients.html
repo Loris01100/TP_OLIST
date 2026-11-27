@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% from "_macros.html" import pagination %}
+{% block titre %}Clients — Administration{% endblock %}
+{% block contenu %}
+<h1>Clients</h1>
+<nav class="onglets"><a href="/admin">Dashboard</a> <a href="/admin/clients" class="actif">Clients</a></nav>
+<p class="discret">{{ total }} compte{{ 's' if total > 1 }} client</p>
+<div class="table-defilante">
+<table>
+  <thead><tr><th>Nom</th><th>E-mail</th><th>Ville</th><th>État</th><th>Inscription</th><th>Segment</th></tr></thead>
+  <tbody>
+  {% for c in clients %}
+    <tr>
+      <td>{{ c.nom }}</td><td>{{ c.email }}</td><td>{{ c.ville }}</td><td>{{ c.etat }}</td>
+      <td>{{ c.date_inscription.strftime('%d/%m/%Y %H:%M') }}</td>
+      <td>{{ c.segment if c.segment is not none else '—' }}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="6">Aucun client inscrit.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{{ pagination(request, page, nb_pages) }}
+{% endblock %}

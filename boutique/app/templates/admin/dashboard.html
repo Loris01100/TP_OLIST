@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block titre %}Dashboard — Administration{% endblock %}
+{% block contenu %}
+<h1>Dashboard</h1>
+<p class="discret">Connecté en tant que {{ admin.email }}</p>
+<nav class="onglets"><a href="/admin" class="actif">Dashboard</a> <a href="/admin/clients">Clients</a></nav>
+<ul class="tuiles">
+  <li><span class="valeur">{{ chiffres.comptes_clients }}</span> comptes clients de la boutique</li>
+  <li><span class="valeur">{{ "{:,}".format(chiffres.produits).replace(",", " ") }}</span> produits</li>
+  <li><span class="valeur">{{ "{:,}".format(chiffres.commandes).replace(",", " ") }}</span> commandes en base</li>
+</ul>
+<p class="discret">Les 20 dernières commandes et l'heure de mise à jour des données arrivent à l'étape 4.</p>
+{% endblock %}

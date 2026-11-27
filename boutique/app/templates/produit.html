@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% from "_macros.html" import photo %}
+{% block titre %}{{ produit.categorie | lisible }} réf. {{ produit.id_produit[:8] }} — Boutique Olist{% endblock %}
+{% block contenu %}
+<p><a href="/catalogue?categorie={{ produit.categorie | urlencode }}">‹ {{ produit.categorie | lisible }}</a></p>
+<article class="fiche">
+  {{ photo(produit, 'photo grande') }}
+  <div>
+    <h1>{{ produit.categorie | lisible }}</h1>
+    <p class="ref">Référence {{ produit.id_produit }}</p>
+    <p class="prix grand">{{ produit.prix | brl }}</p>
+    <dl>
+      <dt>Catégorie</dt><dd>{{ produit.categorie | lisible }} <small>({{ produit.categorie_en | lisible }})</small></dd>
+      <dt>Livraison</dt><dd>{{ produit.frais_port | brl }}</dd>
+      <dt>Poids</dt><dd>{{ produit.poids_g | poids }}</dd>
+      {% if produit.longueur_cm %}
+        <dt>Dimensions</dt><dd>{{ produit.longueur_cm }} × {{ produit.largeur_cm }} × {{ produit.hauteur_cm }} cm</dd>
+      {% endif %}
+    </dl>
+
+    {% if request.session.get('role') == 'client' %}
+      <form method="post" action="/panier/ajouter" class="ajout">
+        <input type="hidden" name="id_produit" value="{{ produit.id_produit }}">
+        <label>Quantité
+          <input type="number" name="quantite" value="1" min="1" max="{{ config.QUANTITE_MAX }}" required>
+        </label>
+        <button type="submit">Ajouter au panier</button>
+      </form>
+    {% elif not request.session.get('role') %}
+      <p><a class="bouton" href="/connexion?suivant=/produit/{{ produit.id_produit }}">Connectez-vous pour l'ajouter au panier</a></p>
+    {% endif %}
+  </div>
+</article>
+{% endblock %}

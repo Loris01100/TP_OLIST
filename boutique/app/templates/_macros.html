@@ -1,0 +1,25 @@
+{# Photo factice : un carré coloré (teinte tirée de l'identifiant) avec les initiales de la catégorie #}
+{% macro photo(produit, classe='photo') -%}
+{% set teinte = (produit.id_produit[:6] | int(0, 16)) % 360 %}
+<svg class="{{ classe }}" viewBox="0 0 100 100" role="img" aria-label="Photo factice ({{ produit.categorie | lisible }})">
+  <rect width="100" height="100" fill="hsl({{ teinte }}, 45%, 86%)"/>
+  <text x="50" y="60" text-anchor="middle" font-size="30" font-family="sans-serif"
+        fill="hsl({{ teinte }}, 40%, 30%)">{{ produit.categorie[:2] | upper }}</text>
+</svg>
+{%- endmacro %}
+
+{% macro pagination(request, page, nb_pages) -%}
+{% if nb_pages > 1 %}
+<nav class="pagination" aria-label="Pages">
+  {% if page > 1 %}
+    <a href="{{ request.url.include_query_params(page=1) }}">« Première</a>
+    <a href="{{ request.url.include_query_params(page=page - 1) }}">‹ Précédente</a>
+  {% endif %}
+  <span>Page {{ page }} / {{ nb_pages }}</span>
+  {% if page < nb_pages %}
+    <a href="{{ request.url.include_query_params(page=page + 1) }}">Suivante ›</a>
+    <a href="{{ request.url.include_query_params(page=nb_pages) }}">Dernière »</a>
+  {% endif %}
+</nav>
+{% endif %}
+{%- endmacro %}

@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block titre %}Inscription — Boutique Olist{% endblock %}
+{% macro champ(nom, libelle, type='text', aide='', autocomplete='') -%}
+  <label for="{{ nom }}">{{ libelle }}</label>
+  <input id="{{ nom }}" name="{{ nom }}" type="{{ type }}" required
+         {% if type != 'password' %}value="{{ valeurs.get(nom, '') }}"{% endif %}
+         {% if autocomplete %}autocomplete="{{ autocomplete }}"{% endif %}
+         {% if nom in erreurs %}aria-invalid="true"{% endif %}>
+  {% if nom in erreurs %}<p class="erreur-champ">{{ erreurs[nom] }}</p>
+  {% elif aide %}<p class="aide">{{ aide }}</p>{% endif %}
+{%- endmacro %}
+{% block contenu %}
+<form method="post" action="/inscription" class="formulaire" novalidate>
+  <h1>Créer un compte</h1>
+  {{ champ('nom', 'Nom', autocomplete='name') }}
+  {{ champ('email', 'Adresse e-mail', 'email', autocomplete='email') }}
+  {{ champ('mot_de_passe', 'Mot de passe', 'password',
+           'Au moins ' ~ config.LONGUEUR_MIN_MOT_DE_PASSE ~ ' caractères.', 'new-password') }}
+  {{ champ('confirmation', 'Confirmer le mot de passe', 'password', autocomplete='new-password') }}
+  {{ champ('code_postal', 'Code postal (CEP)', aide='Par exemple 01310-100.', autocomplete='postal-code') }}
+  {{ champ('ville', 'Ville', aide='Avec ou sans accents : « São Paulo » ou « sao paulo ».', autocomplete='address-level2') }}
+
+  <label for="etat">État</label>
+  <select id="etat" name="etat" required {% if 'etat' in erreurs %}aria-invalid="true"{% endif %}>
+    <option value="">— choisir —</option>
+    {% for e in etats %}
+      <option value="{{ e }}" {% if valeurs.get('etat', '') | upper == e %}selected{% endif %}>{{ e }}</option>
+    {% endfor %}
+  </select>
+  {% if 'etat' in erreurs %}<p class="erreur-champ">{{ erreurs['etat'] }}</p>{% endif %}
+
+  <button type="submit">Créer mon compte</button>
+  <p class="discret">Déjà inscrit ? <a href="/connexion">Se connecter</a></p>
+</form>
+{% endblock %}

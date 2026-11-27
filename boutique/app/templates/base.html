@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block titre %}Boutique Olist{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+{% set role = request.session.get('role') %}
+<header class="entete">
+  <a class="logo" href="/catalogue">Boutique Olist</a>
+  <form class="recherche" action="/catalogue" method="get" role="search">
+    <input type="search" name="q" value="{{ q or '' }}" maxlength="100"
+           placeholder="Catégorie ou référence produit…" aria-label="Rechercher">
+    <button type="submit">Rechercher</button>
+  </form>
+  <nav class="compte">
+    {% if role == 'client' %}
+      <a href="/panier">Panier ({{ nb_articles(request) }})</a>
+      <span class="nom">{{ request.session.get('nom') }}</span>
+      <form method="post" action="/deconnexion"><button class="lien">Déconnexion</button></form>
+    {% elif role == 'admin' %}
+      <a href="/admin">Administration</a>
+      <form method="post" action="/admin/deconnexion"><button class="lien">Déconnexion</button></form>
+    {% else %}
+      <a href="/connexion">Connexion</a>
+      <a class="bouton" href="/inscription">Inscription</a>
+    {% endif %}
+  </nav>
+</header>
+<main>
+  {% for m in messages(request) %}
+    <p class="message {{ m.niveau }}">{{ m.texte }}</p>
+  {% endfor %}
+  {% block contenu %}{% endblock %}
+</main>
+</body>
+</html>

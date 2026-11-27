@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% from "_macros.html" import photo %}
+{% block titre %}Panier — Boutique Olist{% endblock %}
+{% block contenu %}
+<h1>Mon panier</h1>
+{% if lignes %}
+<div class="table-defilante">
+<table class="panier">
+  <thead><tr><th colspan="2">Produit</th><th>Prix</th><th>Livraison</th><th>Quantité</th><th>Sous-total</th><th></th></tr></thead>
+  <tbody>
+  {% for l in lignes %}
+    <tr>
+      <td>{{ photo(l, 'photo mini') }}</td>
+      <td><a href="/produit/{{ l.id_produit }}">{{ l.categorie | lisible }}</a><br><small class="ref">réf. {{ l.id_produit[:8] }}</small></td>
+      <td>{{ l.prix | brl }}</td>
+      <td>{{ l.frais_port | brl }}</td>
+      <td>
+        <form method="post" action="/panier/modifier" class="quantite">
+          <input type="hidden" name="id_produit" value="{{ l.id_produit }}">
+          <input type="number" name="quantite" value="{{ l.quantite }}" min="0" max="{{ config.QUANTITE_MAX }}" aria-label="Quantité">
+          <button type="submit" class="lien">Modifier</button>
+        </form>
+      </td>
+      <td>{{ l.sous_total | brl }}</td>
+      <td>
+        <form method="post" action="/panier/retirer">
+          <input type="hidden" name="id_produit" value="{{ l.id_produit }}">
+          <button type="submit" class="lien danger">Retirer</button>
+        </form>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<dl class="totaux">
+  <dt>Articles</dt><dd>{{ total_articles | brl }}</dd>
+  <dt>Livraison</dt><dd>{{ total_port | brl }}</dd>
+  <dt>Total</dt><dd class="prix">{{ total | brl }}</dd>
+</dl>
+<p><button type="button" disabled title="Arrive à l'étape 3">Commander (étape 3)</button></p>
+{% else %}
+<p>Votre panier est vide. <a href="/catalogue">Parcourir le catalogue</a></p>
+{% endif %}
+{% endblock %}

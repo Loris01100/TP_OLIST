@@ -1,0 +1,11 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+jinja2>=3.1
+python-multipart>=0.0.9
+itsdangerous>=2.2
+pwdlib[argon2]>=0.2
+psycopg[binary,pool]>=3.2
+email-validator>=2.2
+# pour importer src/nettoyage.py (mêmes règles que le nettoyage de l'historique)
+pandas>=2.2
+numpy>=1.26

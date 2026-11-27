@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block titre %}Erreur {{ code }} — Boutique Olist{% endblock %}
+{% block contenu %}
+<h1>Erreur {{ code }}</h1>
+<p>{{ message }}</p>
+<p><a href="/catalogue">Retour au catalogue</a></p>
+{% endblock %}

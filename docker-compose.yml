@@ -43,6 +43,28 @@ services:
       - --allow-root
       - --ServerApp.root_dir=/workspace
 
+  boutique:
+    build:
+      context: ./boutique
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: olist
+      PGUSER: olist
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Renseigne POSTGRES_PASSWORD dans .env}
+      BOUTIQUE_SECRET_KEY: ${BOUTIQUE_SECRET_KEY:?Renseigne BOUTIQUE_SECRET_KEY dans .env}
+      BOUTIQUE_ADMIN_EMAIL: ${BOUTIQUE_ADMIN_EMAIL:-}
+      BOUTIQUE_ADMIN_MOT_DE_PASSE: ${BOUTIQUE_ADMIN_MOT_DE_PASSE:-}
+      # Pour "import nettoyage" : mêmes règles (États, villes) que le nettoyage de l'historique
+      PYTHONPATH: /opt/olist/src
+    volumes:
+      - ./src:/opt/olist/src:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   # Crée la base "airflow" (métadonnées) si elle n'existe pas encore.
   # Les scripts docker-entrypoint-initdb.d ne tournent qu'au premier démarrage
   # du volume : ce service one-shot marche aussi sur un volume déjà rempli.
