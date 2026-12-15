@@ -4,15 +4,15 @@ On change d'orateur toutes les 5 slides. La présentation dure 25 minutes pour 3
 
 | Orateur | Slides |
 |---|---|
-| **Orateur 1** · [Nom 1] | 1–5 · 16–20 · 31–34 |
-| **Orateur 2** · [Nom 2] | 6–10 · 21–25 |
-| **Orateur 3** · [Nom 3] | 11–15 · 26–30 |
+| **Orateur 1** · Loris | 1–5 · 16–20 · 31–34 |
+| **Orateur 2** · Eduardo | 6–10 · 21–25 |
+| **Orateur 3** · Julien | 11–15 · 26–30 |
 
 Les notes ci-dessous sont des mots-clés, pas un texte à lire.
 
 ---
 
-## Orateur 1 · slides 1 à 5
+## Orateur 1 (Loris) · slides 1 à 5
 
 **1. Titre : OLIST**
 - présenter l'équipe
@@ -44,7 +44,7 @@ Les notes ci-dessous sont des mots-clés, pas un texte à lire.
 - 62 tests, 7 s pour 1,4 M lignes
 - idempotent, réutilisé par Airflow
 
-## Orateur 2 · slides 6 à 10
+## Orateur 2 (Eduardo) · slides 6 à 10
 
 **6. DJ1 · Étape 5 : données finales**
 - tables de rejets + raison
@@ -75,7 +75,7 @@ Les notes ci-dessous sont des mots-clés, pas un texte à lire.
 - 20 dernières commandes, heure de mise à jour
 - chaque élément = question métier + décision
 
-## Orateur 3 · slides 11 à 15
+## Orateur 3 (Julien) · slides 11 à 15
 
 **11. DJ2 · Étape 5 : robot et sécurité**
 - robot par HTTP, tirages réalistes + anomalies
@@ -106,7 +106,7 @@ Les notes ci-dessous sont des mots-clés, pas un texte à lire.
 - règle : silhouette meilleure ET < 30 % de changements
 - pas à chaque commande : segments instables
 
-## Orateur 1 · slides 16 à 20
+## Orateur 1 (Loris) · slides 16 à 20
 
 **16. DJ3 · Étape 5 : DAG qualité**
 - toutes les 10 min, 8 contrôles
@@ -126,22 +126,24 @@ Les notes ci-dessous sont des mots-clés, pas un texte à lire.
 - 3 brokers KRaft, réplication 3, `min.insync.replicas` 2
 - auto-création coupée
 - Kafka UI 8083, Flink 8082, 4 slots
+- mémoire Flink : défauts de l'image (1 600 / 1 728 Mo), utilisé 357 / 486 Mo
 - connecteurs Kafka, JDBC, Postgres
 
 **20. J4 · Étape 2 : manipulations en ligne de commande**
-- 6 partitions × 3 répliques
-- même clé → même partition
-- groupes de consommateurs, lag, reset offsets
-- broker arrêté → nouveau leader
-- topic absent → échec
+- topic `essai` : 6 partitions × 3 répliques, ISR 1,2,3
+- clé `sp` → partition 0, offsets 0-2
+- `groupe-a` : 3 + 3 partitions ; `groupe-b` relit tout ; le survivant prend les 6
+- lag 3 sur la partition 5 → reset → relu depuis le début
+- broker 3 coupé : leader 1 en 11 s, ISR complet 6 s après le retour
+- topic absent → `UNKNOWN_TOPIC_OR_PARTITION`
 
-## Orateur 2 · slides 21 à 25
+## Orateur 2 (Eduardo) · slides 21 à 25
 
 **21. J4 · Étape 3 : temps réel ou batch**
 - critère : la valeur baisse-t-elle vite ?
 - temps réel : fil des commandes, alertes > 1 000 R$, totaux par minute
 - batch : CA, saison, segments
-- restitution : choix contesté
+- objection attendue : CA du jour en temps réel ? → non, décision au jour, étoile en 75 ms
 
 **22. J4 · Étape 3 : événements**
 - un seul : `commande_validee`
@@ -158,45 +160,52 @@ Les notes ci-dessous sont des mots-clés, pas un texte à lire.
 **24. J4 · Étape 4 : job Flink, ni perte ni doublon**
 - source → enrichir → agréger → détecter → tenir
 - filigrane 30 s, cache 10 min, TUMBLE 1 min
+- correctif : heure lue en texte → `TO_TIMESTAMP` (sinon nulle, le sink plantait)
+- retard 20 s : compté ; arrivé après le filigrane : hors agrégat, mais enrichi
 - commit après le fichier, topic des invalides
 - checkpoints 10 s, exactly-once
 - SSE `/admin/flux`
 
 **25. J4 · Étape 5 : surveiller et pannes**
-- lag, contre-pression, checkpoints
-- TaskManager arrêté → reprise
-- 1 broker arrêté → OK
-- 2 brokers arrêtés → refus (voulu)
+- lag, contre-pression ; checkpoint 95 ms, 11 Ko
+- robot 30/min : `POST /commande` 542 ms, lag 0
+- TaskManager coupé → RUNNING en 52 s, 16 checkpoints restaurés
+- broker 3 coupé → leader 1 en 11 s, écriture OK
+- 2 brokers coupés → `Message timed out`, refus (voulu)
 
-## Orateur 3 · slides 26 à 30
+## Orateur 3 (Julien) · slides 26 à 30
 
 **26. J4 · Étape 5 : latence et débit**
-- 64 s → [x] s
-- filigrane et checkpoint : latence vs exactitude
+- 64 s → 2,9 s
+- filigrane et checkpoint : latence vs exactitude (non variés)
 - boutique : sûreté avant débit
 
 **27. J4 · Étape 5 : banc producteur**
-- 100 000 messages
-- acks 0 / 1 / all, linger, compression
-- débit, médiane, p99
-- retenu : acks=all + idempotence
+- 100 000 messages, topic `bench`
+- acks=0 : 208 000 msg/s, le moins sûr
+- lz4 : disque 10 440 → 2 592 Ko ; zstd plus petit mais plus lent
+- perf-test officiel : 93 197 msg/s, même ordre
+- boutique : acks=all, idempotence, linger 5 ms, sans compression
 
 **28. J4 · Étape 5 : parallélisme**
 - SP = 42 % → partition chaude si clé = État
-- parallélisme Flink 1 suffit
-- 4e consommateur inutile (3 partitions)
+- clé SP : 100 000 / 0 / 0 ; clé unique : ≈ 33 000 chacune ; même débit
+- parallélisme Flink 1 suffit (2 et 4 non relancés)
+- 1 `ecrivain_csv`, lag 0 ; 4e consommateur inutile
 
 **29. J4 · Étape 5 : optimiser les requêtes**
-- EXPLAIN Flink et Postgres
-- cache de jointure, mini-lots, TTL de l'état
+- EXPLAIN Flink : source lue une fois, filtre + 7 colonnes avant les jointures
+- mini-lots et TTL inutiles à 30 cmd/min (checkpoint 11 Ko)
+- index : 20 dernières commandes 200 → 11,5 ms ; consultations 8-12 → 0,07 ms
 - jointure de consultation plutôt qu'entre flux
 
 **30. J4 · Étape 5 : 8 bonnes pratiques**
 - auto-création coupée, acks=all, clé `order_id`
 - commit après effet, topic des invalides
 - exactly-once, cache borné, batch quand ça suffit
+- citer la mesure de chaque carte
 
-## Orateur 1 · slides 31 à 34
+## Orateur 1 (Loris) · slides 31 à 34
 
 **31. J4 · Étape 6 : plan de cluster**
 - 160 commandes/j, pic 1 176 (Black Friday)
@@ -208,8 +217,8 @@ Les notes ci-dessous sont des mots-clés, pas un texte à lire.
 **33. Conclusion**
 - construit : données → boutique → Airflow → Kafka/Flink
 - retenu : une seule source, mesurer avant d'optimiser
-- 64 s → [x] s
-- limites et suite
+- 64 s → 2,9 s (commande → événement enrichi)
+- limites : robot pas au max, parallélisme 2 et 4 non mesurés, client_geo sans les nouveaux clients
 
 **34. Obrigado**
 - questions
