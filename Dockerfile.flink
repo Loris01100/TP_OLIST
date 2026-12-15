@@ -1,0 +1,15 @@
+FROM flink:1.19.1-scala_2.12-java17
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL -o /opt/flink/lib/flink-sql-connector-kafka-3.2.0-1.19.jar \
+        https://repo1.maven.org/maven2/org/apache/flink/flink-sql-connector-kafka/3.2.0-1.19/flink-sql-connector-kafka-3.2.0-1.19.jar \
+    && curl -fsSL -o /opt/flink/lib/flink-connector-jdbc-3.2.0-1.19.jar \
+        https://repo1.maven.org/maven2/org/apache/flink/flink-connector-jdbc/3.2.0-1.19/flink-connector-jdbc-3.2.0-1.19.jar \
+    && curl -fsSL -o /opt/flink/lib/postgresql-42.7.4.jar \
+        https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.4/postgresql-42.7.4.jar
+COPY flink/demarrer.sh /demarrer.sh
+RUN chmod 755 /demarrer.sh
+USER root
+ENTRYPOINT ["/demarrer.sh"]

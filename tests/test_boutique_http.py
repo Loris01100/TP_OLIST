@@ -9,6 +9,7 @@ avec leurs fichiers de commande (pour qu'Airflow ne les charge pas comme de vrai
 import csv
 import os
 import re
+import time
 import uuid
 from decimal import Decimal
 from pathlib import Path
@@ -123,7 +124,12 @@ def commander(session, paniers: dict, **paiement):
     r = session.post(URL + "/commande", data={"type_paiement": "credit_card", "echeances": 3, **paiement})
     m = re.search(r"Commande ([0-9a-f]{8}) enregistrée", r.text)
     assert r.status_code == 200 and m, r.text[:500]
-    fichiers = list(ENTRANTES.glob(f"commande_*_{m.group(1)}*.csv"))
+    fichiers = []
+    for _ in range(40):  # le CSV arrive tout de suite, ou quelques secondes plus tard via ecrivain_csv
+        fichiers = list(ENTRANTES.glob(f"commande_*_{m.group(1)}*.csv"))
+        if fichiers:
+            break
+        time.sleep(0.25)
     assert len(fichiers) == 1
     return r, fichiers[0]
 

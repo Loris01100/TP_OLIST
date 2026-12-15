@@ -63,6 +63,7 @@ services:
       # Pour "import nettoyage" : mêmes règles (États, villes) que le nettoyage de l'historique
       PYTHONPATH: /opt/olist/src
       BOUTIQUE_DOSSIER_DONNEES: /opt/olist/donnees
+      KAFKA_BOOTSTRAP_SERVERS: kafka1:29092,kafka2:29092,kafka3:29092
     # Même UID que l'hôte et qu'Airflow pour partager donnees/
     user: "${AIRFLOW_UID:-1000}"
     volumes:
@@ -70,6 +71,8 @@ services:
       - ./donnees:/opt/olist/donnees
     depends_on:
       boutique-init-db:
+        condition: service_completed_successfully
+      kafka-init:
         condition: service_completed_successfully
 
   # Tables de la boutique et rôle PostgreSQL "boutique" (idempotent, relancé à chaque démarrage)
@@ -150,6 +153,140 @@ services:
       retries: 20
       start_period: 60s
 
+  # Trois brokers KRaft : chacun est broker et contrôleur, les trois votent.
+  kafka1: &kafka
+    image: apache/kafka:3.9.0
+    hostname: kafka1
+    environment: &kafka-env
+      CLUSTER_ID: 5L6g3nShT-eMCtK--X86sw
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:29092,CONTROLLER://:29093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka1:29092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka1:29093,2@kafka2:29093,3@kafka3:29093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+      KAFKA_MIN_INSYNC_REPLICAS: 2
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms512m -Xmx512m
+    volumes:
+      - kafka1_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:29092 || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 40s
+
+  kafka2:
+    <<: *kafka
+    hostname: kafka2
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka2:29092
+    volumes:
+      - kafka2_data:/var/lib/kafka/data
+
+  kafka3:
+    <<: *kafka
+    hostname: kafka3
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka3:29092
+    volumes:
+      - kafka3_data:/var/lib/kafka/data
+
+  kafka-init:
+    image: apache/kafka:3.9.0
+    volumes:
+      - ./kafka/creer_topics.sh:/creer_topics.sh:ro
+    entrypoint: ["/bin/bash", "/creer_topics.sh"]
+    depends_on:
+      kafka1: {condition: service_healthy}
+      kafka2: {condition: service_healthy}
+      kafka3: {condition: service_healthy}
+    restart: "no"
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    ports:
+      - "127.0.0.1:8083:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: olist
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka1:29092,kafka2:29092,kafka3:29092
+      DYNAMIC_CONFIG_ENABLED: "true"
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+
+  jobmanager:
+    build:
+      context: .
+      dockerfile: Dockerfile.flink
+    command: jobmanager
+    ports:
+      - "127.0.0.1:8082:8081"
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 4
+        parallelism.default: 1
+        state.checkpoints.dir: file:///opt/flink/checkpoints
+        execution.checkpointing.interval: 10s
+        execution.checkpointing.mode: EXACTLY_ONCE
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Renseigne POSTGRES_PASSWORD dans .env}
+    volumes:
+      - flink_checkpoints:/opt/flink/checkpoints
+      - ./flink:/opt/olist/flink:ro
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+
+  taskmanager:
+    build:
+      context: .
+      dockerfile: Dockerfile.flink
+    command: taskmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 4
+        parallelism.default: 1
+        state.checkpoints.dir: file:///opt/flink/checkpoints
+        execution.checkpointing.interval: 10s
+        execution.checkpointing.mode: EXACTLY_ONCE
+    volumes:
+      - flink_checkpoints:/opt/flink/checkpoints
+    depends_on:
+      - jobmanager
+
+  ecrivain-csv:
+    build:
+      context: ./boutique
+    user: "${AIRFLOW_UID:-1000}"
+    command: ["python", "/opt/olist/src/ecrivain_csv.py"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka1:29092,kafka2:29092,kafka3:29092
+      BOUTIQUE_DOSSIER_DONNEES: /opt/olist/donnees
+      PYTHONPATH: /app
+    volumes:
+      - ./src:/opt/olist/src:ro
+      - ./donnees:/opt/olist/donnees
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+
 volumes:
   postgres_data:
   airflow_logs:
+  kafka1_data:
+  kafka2_data:
+  kafka3_data:
+  flink_checkpoints:

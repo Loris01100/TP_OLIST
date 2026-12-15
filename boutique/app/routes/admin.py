@@ -3,11 +3,13 @@
 `public` : la page de connexion dédiée (accessible sans être connecté).
 `router` : tout le reste, protégé une fois pour toutes par admin_requis.
 """
+import json
 import math
 import time
+import urllib.request
 
 from fastapi import APIRouter, Depends, Form, Query, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 
 from .. import config
 from ..db import connexion_db
@@ -103,7 +105,30 @@ def dashboard(request: Request, admin=Depends(admin_requis), conn=Depends(connex
         "ca_mois": ca_mois, "ca_mois_max": max((m["ca"] for m in ca_mois), default=1),
         "ca_etat": ca_etat, "ca_etat_max": max((e["ca"] for e in ca_etat), default=1),
         "duree_ms": duree_ms,
+        "sante": sante_plateforme(),
     })
+
+
+def sante_plateforme() -> dict:
+    """Fichiers encore en attente, job Flink, lag du groupe qui écrit les CSV."""
+    en_attente = len(list(config.DOSSIER_ENTRANTES.glob("commande_*.csv"))) if config.DOSSIER_ENTRANTES.exists() else 0
+    flink = "inconnu"
+    try:
+        with urllib.request.urlopen("http://jobmanager:8081/jobs/overview", timeout=2) as rep:
+            jobs = json.load(rep).get("jobs", [])
+        flink = f"{sum(1 for j in jobs if j.get('state') == 'RUNNING')} job(s) en cours"
+    except OSError:
+        flink = "injoignable"
+    return {"fichiers": en_attente, "flink": flink}
+
+
+@router.get("/flux")
+def flux_direct(request: Request):
+    """Server-Sent Events : le navigateur reçoit les commandes enrichies sans recharger."""
+    from ..direct import suivre
+
+    return StreamingResponse(suivre(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @router.get("/clients")

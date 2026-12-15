@@ -21,6 +21,9 @@ POOL_MIN = int(os.environ.get("BOUTIQUE_POOL_MIN", "2"))
 POOL_MAX = int(os.environ.get("BOUTIQUE_POOL_MAX", "10"))
 
 # Dossier partagé avec Airflow : la boutique écrit dans entrantes/, Airflow déplace vers traitees/ ou rejetees/
+# Vide : la boutique écrit encore le CSV elle-même (tests, lancement sans Kafka).
+KAFKA_BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "")
+
 DOSSIER_DONNEES = Path(os.environ.get("BOUTIQUE_DOSSIER_DONNEES", "/opt/olist/donnees"))
 DOSSIER_ENTRANTES = DOSSIER_DONNEES / "entrantes"
 DOSSIER_REJETEES = DOSSIER_DONNEES / "rejetees"

@@ -13,6 +13,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from . import config
 from .db import creer_pool
+from .direct import demarrer as demarrer_direct
 from .gabarits import templates
 from .routes import admin, catalogue, commandes, comptes, panier
 from .securite import hacher
@@ -48,6 +49,7 @@ async def lifespan(app: FastAPI):
         ).fetchall()
     app.state.noms_categories = {c["categorie"] for c in app.state.categories}
     app.state.pool = pool
+    demarrer_direct()
     yield
     pool.close()
 

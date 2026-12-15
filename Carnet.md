@@ -1227,3 +1227,24 @@ dizaine de secondes de frais fixes, sans jamais atteindre la seconde.
 En résumé, seuls les éléments « ce qui se passe maintenant » ont besoin du temps réel : les dernières commandes,
 et à la rigueur les compteurs du jour. Tout le reste peut rester en batch. Ce sera le point de départ de la
 journée 4 : Kafka et Flink pour les premiers, Airflow pour les seconds.
+
+## Journée 4 — Kafka et Flink
+
+On a branché la décision ci-dessus, sans refaire le batch.
+
+- Trois brokers (`kafka1`, `kafka2`, `kafka3`), mode KRaft, chacun broker et contrôleur. Réplication 3, `min.insync.replicas` 2, création automatique des topics coupée. Kafka UI sur le port 8083 (8080 est déjà pris par un autre projet). Les topics sont créés par `kafka/creer_topics.sh`.
+- La boutique publie `commande_validee` dans `commandes` (`acks=all`, producteur idempotent) et n'écrit plus le CSV elle-même. Si Kafka ne confirme pas, la commande est refusée au client.
+- `ecrivain_csv` écrit le CSV dans `donnees/entrantes/` et ne commit son offset qu'après. Même commande relue : même nom de fichier. Message illisible : topic `commandes-invalides`.
+- Flink (interface sur le port 8082) lit `commandes`, joint `client_geo` et `segments_clients`, écrit le fil enrichi, le total par minute et les alertes au-dessus de 1 000 R$. Points de contrôle toutes les 10 s, filigrane de 30 s. Lancement : `docker compose exec jobmanager bash /opt/olist/flink/lancer_job.sh`.
+- Le dashboard garde les tuiles PostgreSQL et ajoute un bloc « En direct » (SSE) qui dit sa source.
+
+Le détail des choix est dans `docs/exercice3.md`, les compromis de performance dans `docs/exerice4.md`, le passage en production dans `docs/plan_cluster_kafka.md`.
+
+Manipulations demandées par le sujet, à refaire une fois le cluster debout, et ce qu'on doit observer :
+
+1. `kafka-topics.sh --describe` sur un topic de test à 6 partitions et 3 répliques : un leader par partition, ISR de 3 quand tout va bien.
+2. Deux messages de même clé sortent de la même partition.
+3. Deux consommateurs du même groupe se partagent les partitions ; un troisième groupe lit tout. Arrêter l'un des deux déclenche un rééquilibrage.
+4. Groupe arrêté, nouveaux messages : le lag monte. `--reset-offsets --to-earliest` relit depuis le début.
+5. Arrêter un broker : ses partitions élisent un autre leader. Au retour, l'ISR se complète.
+6. Écrire dans un topic absent échoue. C'est voulu : un mauvais nom de topic ne crée pas un journal fantôme.

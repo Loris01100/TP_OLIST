@@ -61,5 +61,16 @@
     {{ barres(ca_etat, 'etat', ca_etat_max) }}
   </section>
 </div>
-<p class="discret">Page calculée en {{ duree_ms | round | int }} ms, sur le modèle en étoile (fait_ventes).</p>
+<p class="discret">Page calculée en {{ duree_ms | round | int }} ms, sur le modèle en étoile (fait_ventes). Source : PostgreSQL, fraîcheur = dernier passage Airflow.</p>
+
+<section class="direct" id="direct">
+  <h2>En direct <span class="discret">· Kafka / Flink · la page ne se recharge pas</span></h2>
+  <p class="maj">Santé : {{ sante.fichiers }} fichier(s) en attente dans entrantes/ · Flink {{ sante.flink }}</p>
+  <ul class="tuiles">
+    <li><span class="valeur" id="direct-nb">0</span> commandes vues depuis l'ouverture</li>
+    <li><span class="valeur" id="direct-alerte">0</span> alertes (panier &gt; 1 000 R$)</li>
+  </ul>
+  <ul id="direct-liste"></ul>
+</section>
+<script src="/static/direct.js"></script>
 {% endblock %}

@@ -10,6 +10,7 @@ from fastapi.responses import RedirectResponse
 
 from .. import config
 from ..db import connexion_db
+from ..evenements import EchecPublication, publier_commande
 from ..fichier_commande import construire_lignes, ecrire_atomiquement, nom_fichier
 from ..gabarits import flash, templates
 from ..modeles import Paiement
@@ -62,8 +63,9 @@ def commander(
     montant = lignes[0]["payment_value"]
 
     try:
-        # Registre d'abord, fichier ensuite, commit à la fin : si l'écriture du fichier échoue,
-        # la ligne du registre est annulée ; le client ne voit jamais une commande sans fichier.
+        # Le registre et la publication sont dans la même transaction.
+        # Si Kafka ne confirme pas, le registre est annulé : pas de fausse confirmation.
+        # Le CSV n'est plus écrit ici : ecrivain_csv le produit depuis le topic.
         with conn.transaction():
             conn.execute(
                 """INSERT INTO commandes_boutique (id_commande, id_compte, id_client, date_commande, fichier,
@@ -72,9 +74,14 @@ def commander(
                 (id_commande, client["id_compte"], id_client, instant, fichier, len(lignes), montant,
                  paiement.type_paiement, paiement.echeances),
             )
-            ecrire_atomiquement(config.DOSSIER_ENTRANTES, fichier, lignes)
-    except OSError:
-        log.exception("Écriture du fichier %s impossible", fichier)
+            if config.KAFKA_BOOTSTRAP:
+                publier_commande(id_commande=id_commande, id_client=id_client, instant=instant,
+                                 compte=client, lignes=lignes, fichier=fichier,
+                                 type_paiement=paiement.type_paiement, echeances=paiement.echeances)
+            else:
+                ecrire_atomiquement(config.DOSSIER_ENTRANTES, fichier, lignes)
+    except (OSError, EchecPublication):
+        log.exception("Commande %s non publiée", id_commande)
         flash(request, "La commande n'a pas pu être enregistrée. Réessayez dans un instant.", "erreur")
         return RedirectResponse("/panier", status_code=303)
 

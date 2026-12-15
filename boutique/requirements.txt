@@ -10,3 +10,4 @@ email-validator>=2.2
 pandas>=2.2
 numpy>=1.26
 tzdata
+confluent-kafka>=2.6
