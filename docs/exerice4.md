@@ -1,15 +1,30 @@
 # Exercice 4 — performances
 
-Le nom du fichier reprend la faute du sujet (`exerice4`). Les mesures chiffrées se font avec le cluster démarré : `src/bench_producteur.py` pour le producteur, Kafka UI (port 8083) pour le lag, l'interface Flink (port 8082) pour le débit et les points de contrôle. On ne remplit pas ici des chiffres qu'on n'a pas mesurés.
+Le nom du fichier reprend la faute du sujet (`exerice4`). Mesures du 15 décembre, sur le cluster local (3 brokers). `src/bench_producteur.py` envoie 100 000 messages sur le topic `bench` (3 partitions, réplication 3). Le disque est la somme des trois répliques.
 
-| Goulot | Comment on le voit | Piste | Compromis |
+| acks | linger.ms | compression | Débit (msg/s) | Médiane (ms) | p99 (ms) | Disque (Ko) |
+|---|---|---|---|---|---|---|
+| 0 | 0 | none | 208 190 | 1,8 | 322 | 12 432 |
+| 1 | 0 | none | 127 986 | 181 | 594 | 12 228 |
+| all | 0 | none | 174 297 | 520 | 543 | 10 440 |
+| all | 20 | none | 109 019 | 526 | 893 | 10 440 |
+| all | 20 | lz4 | 122 355 | 576 | 785 | 2 592 |
+| all | 20 | zstd | 82 033 | 697 | 1 199 | 1 872 |
+
+L'outil officiel `kafka-producer-perf-test.sh`, même topic, `acks=all`, linger 20, lz4, messages de 15 octets : 93 197 msg/s, moyenne 347 ms, médiane 356 ms, p99 795 ms.
+
+Ces médianes sont celles d'un flot de 100 000 messages. Une commande isolée de la boutique n'attend pas une demi-seconde côté Kafka : le robot, à 30 commandes par minute, mesure 542 ms en moyenne pour `POST /commande` (max 558 ms), et un message enrichi est sorti en 2,9 s.
+
+Clé `SP` sur 100 000 messages : 100 000 / 0 / 0 sur les trois partitions, 174 000 msg/s. Clé différente à chaque message : 33 453 / 33 323 / 33 224, 177 000 msg/s. Le débit ne bouge pas à ce volume. Le coût est ailleurs : une seule partition, donc un seul leader et un seul consommateur du groupe, porte tout. C'est ce qui arriverait avec une clé par État, São Paulo en tête.
+
+| Goulot | Ce qu'on a mesuré | Piste gardée | Compromis |
 |---|---|---|---|
-| Producteur | débit et p99 de `bench_producteur.py`, à comparer à `kafka-producer-perf-test.sh` | `acks=all` + `linger.ms=20` + lz4 pour la boutique | on perd un peu de latence d'envoi, on gagne le débit et on ne perd pas de message |
-| Partition chaude | même charge avec une clé par État : la partition de SP reçoit le plus gros | clé = `order_id`, 3 partitions | l'ordre n'est garanti que par commande, ce qui suffit |
-| Consommateurs Python | 1, puis 2, puis 3 `ecrivain_csv` dans le groupe `ecrivain-csv`, puis un 4e | s'arrêter au nombre de partitions (3) | un processus de plus ne reçoit rien et ne fait que du rééquilibrage |
-| Flink | parallélisme 1, 2, 4 dans l'interface (4 slots) | rester à 1 tant que le débit du robot (30/min) est ridicule devant un slot | au-delà du nombre de partitions, des sous-tâches attendent |
-| Fenêtre et checkpoint | filigrane 30 s, checkpoint 10 s : une commande de 5 min est ignorée, une de 30 s est comptée | garder 30 s et 10 s | fraîcheur de la minute contre exactitude ; exactly-once ajoute jusqu'à 10 s |
-| Postgres | `EXPLAIN ANALYZE` des requêtes du dashboard (déjà ~75 ms sur l'étoile, noté au carnet) | ne pas recalculer ces requêtes à chaque commande | le temps réel ne remplace pas l'étoile |
+| Producteur | lz4 : 2 592 Ko au lieu de 10 440 Ko, 122 355 msg/s contre 109 019 sans compression (acks=all, linger 20) | `acks=all`, linger 5 ms, pas de compression sur la boutique : une commande à la fois, le lot ne sert à rien | zstd est plus petit (1 872 Ko) mais plus lent (82 033 msg/s, p99 1,2 s) |
+| Partition chaude | clé `SP` : 100 000 / 0 / 0. Clé unique : environ 33 000 par partition. Débit identique, ~175 000 msg/s | clé = `order_id` | l'ordre n'est garanti que par commande |
+| Consommateurs | à 30 commandes/min, un seul `ecrivain_csv` a un lag de 0. Sur le topic `essai`, deux consommateurs se partagent les partitions ; quand l'un s'arrête, l'autre prend les six | un processus, le topic `commandes` n'a que 3 partitions | un quatrième processus ne recevrait rien |
+| Flink | le job tourne à parallélisme 1, 4 slots libres. À 30 commandes/min le lag reste 0. Un point de contrôle : 95 ms, 11 Ko | rester à 1 | on n'a pas relancé le job à 2 puis à 4 : le robot ne sature pas un slot |
+| Fenêtre | commande à 20 s de retard comptée (minute 12:39, 2 commandes). Commande de 5 min comptée seulement si elle arrive avant le filigrane ; après, elle disparaît de l'agrégat | filigrane 30 s, checkpoint 10 s | une minute juste plutôt qu'une minute affichée trop tôt |
+| Postgres | les tuiles du dashboard restent sur l'étoile (~75 ms, déjà noté au carnet) | ne pas les recalculer à chaque commande | le temps réel ne remplace pas le batch |
 
 ## Pourquoi débit et latence ne montent pas ensemble
 

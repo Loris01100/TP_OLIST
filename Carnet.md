@@ -1240,11 +1240,36 @@ On a branché la décision ci-dessus, sans refaire le batch.
 
 Le détail des choix est dans `docs/exercice3.md`, les compromis de performance dans `docs/exerice4.md`, le passage en production dans `docs/plan_cluster_kafka.md`.
 
-Manipulations demandées par le sujet, à refaire une fois le cluster debout, et ce qu'on doit observer :
+Manipulations faites sur le cluster, topic `essai` (6 partitions, 3 répliques). Le quorum montre 3 votants, leader contrôleur 3.
 
-1. `kafka-topics.sh --describe` sur un topic de test à 6 partitions et 3 répliques : un leader par partition, ISR de 3 quand tout va bien.
-2. Deux messages de même clé sortent de la même partition.
-3. Deux consommateurs du même groupe se partagent les partitions ; un troisième groupe lit tout. Arrêter l'un des deux déclenche un rééquilibrage.
-4. Groupe arrêté, nouveaux messages : le lag monte. `--reset-offsets --to-earliest` relit depuis le début.
-5. Arrêter un broker : ses partitions élisent un autre leader. Au retour, l'ISR se complète.
-6. Écrire dans un topic absent échoue. C'est voulu : un mauvais nom de topic ne crée pas un journal fantôme.
+1. `kafka-topics.sh --describe` : chaque partition a un leader (1, 2 ou 3) et un ISR de 3 (`1,2,3`).
+2. Trois messages de clé `sp` sont sortis partition 0, offsets 0, 1 et 2. La clé `rj` est sortie partition 5. Même clé, même partition.
+3. Deux consommateurs du groupe `groupe-a` se sont partagé les partitions 3 et 3. Un groupe `groupe-b` a relu les 10 messages depuis le début, y compris ceux déjà lus par `groupe-a`. Après l'arrêt d'un des deux, le survivant s'est retrouvé avec les 6 partitions.
+4. Groupe arrêté, 3 messages de clé `lag` : la partition 5 affiche un lag de 3, les autres 0. `--reset-offsets --to-earliest` a remis les offsets à 0, et la relecture a repris au premier message (`sp`).
+5. Arrêt d'un broker : noté plus bas, avec les pannes.
+6. Écrire dans `ce-topic-nexiste-pas` répond `UNKNOWN_TOPIC_OR_PARTITION` et le topic n'apparaît pas dans la liste. Un mauvais nom ne crée pas un journal vide.
+
+Mesures, le 15 décembre.
+
+Producteur, 100 000 messages, topic `bench`, 3 partitions, 3 répliques. Le disque compte les trois copies.
+
+| acks | linger | compression | msg/s | médiane | p99 | disque |
+|---|---|---|---|---|---|---|
+| 0 | 0 | none | 208 190 | 1,8 ms | 322 ms | 12 432 Ko |
+| 1 | 0 | none | 127 986 | 181 ms | 594 ms | 12 228 Ko |
+| all | 0 | none | 174 297 | 520 ms | 543 ms | 10 440 Ko |
+| all | 20 | none | 109 019 | 526 ms | 893 ms | 10 440 Ko |
+| all | 20 | lz4 | 122 355 | 576 ms | 785 ms | 2 592 Ko |
+| all | 20 | zstd | 82 033 | 697 ms | 1 199 ms | 1 872 Ko |
+
+`kafka-producer-perf-test.sh` (`acks=all`, linger 20, lz4, 15 octets) : 93 197 msg/s, moyenne 347 ms, médiane 356 ms, p99 795 ms. Le tableau Python est plus haut en débit parce que le callback compte vite ; l'ordre des lignes est le même : `acks=0` est le plus rapide et le moins sûr, zstd est le plus petit et le plus lent.
+
+Clé `SP` : les 100 000 messages sur la partition 0 (174 000 msg/s). Clé unique : 33 453 / 33 323 / 33 224 (177 000 msg/s). Même débit ici. Une clé par État laisserait São Paulo seul sur une partition.
+
+Robot, 12 commandes à 30 par minute : `POST /commande` moyen 542 ms, max 558 ms. Les 12 sont dans le topic `commandes`, le lag de `ecrivain-csv` est 0, et il y a 12 CSV. Flink reste `RUNNING`.
+
+Retard. La commande datée de 12:34 (55 R$) est entrée dans sa minute, elle était arrivée avant le filigrane. Celle de 12:38 (77 R$), envoyée après, n'est dans aucune minute. Celle avec 20 s de retard est avec la commande à l'heure : minute 12:39, 2 commandes, 32 R$. Les quatre messages, retard compris, sont dans `commandes-enrichies`. L'un d'eux est apparu 2,9 s après l'écriture.
+
+Point de contrôle vu dans l'interface : 95 ms, 11 Ko. TaskManager coupé : le job passe `RESTARTING` au bout de 27 s, `RUNNING` à 52 s, 16 points de contrôle restaurés.
+
+Broker 3 coupé : au bout de 11 s, les partitions dont il était leader (2 et 5) ont le leader 1, et l'ISR n'a plus que 2 brokers. Environ 6 s après son retour, l'ISR est de nouveau complet. Écriture `acks=all` : elle passe avec un broker arrêté, elle expire (`Message timed out`) quand il n'en reste qu'un. La boutique refuserait alors la commande, elle ne la confirmerait pas à vide.

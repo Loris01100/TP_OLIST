@@ -11,6 +11,7 @@ from confluent_kafka import Producer
 
 N = int(os.environ.get("BENCH_N", "100000"))
 BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "kafka1:29092")
+TOPIC = os.environ.get("BENCH_TOPIC", "bench")
 latences: list[float] = []
 
 
@@ -29,7 +30,7 @@ def main() -> None:
     })
     debut = time.perf_counter()
     for i in range(N):
-        producteur.produce("commandes", key=f"bench-{i}".encode(), value=b'{"type":"bench"}', on_delivery=accuse)
+        producteur.produce(TOPIC, key=f"bench-{i}".encode(), value=b'{"type":"bench"}', on_delivery=accuse)
         if i % 1000 == 0:
             producteur.poll(0)
     producteur.flush(120)
