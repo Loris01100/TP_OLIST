@@ -157,7 +157,7 @@ Les notes ci-dessous sont des mots-clés, pas un texte à lire.
 - Flink → SSE → dashboard
 - `ecrivain_csv` → CSV → Airflow inchangé
 
-**24. J4 · Étape 4 : job Flink, ni perte ni doublon**
+**24. J4 · Étape 4 : job Flink**
 - source → enrichir → agréger → détecter → tenir
 - filigrane 30 s, cache 10 min, TUMBLE 1 min
 - correctif : heure lue en texte → `TO_TIMESTAMP` (sinon nulle, le sink plantait)
@@ -220,7 +220,7 @@ Les notes ci-dessous sont des mots-clés, pas un texte à lire.
 - 64 s → 2,9 s (commande → événement enrichi)
 - limites : robot pas au max, parallélisme 2 et 4 non mesurés, client_geo sans les nouveaux clients
 
-**34. Obrigado**
+**34. Merci · questions**
 - questions
 
 ---
