@@ -164,6 +164,70 @@ def entrainer(df: pd.DataFrame, k: int, graine: int = 42) -> dict:
     }
 
 
+def echantillon_fixe(ids: pd.Series, une_sur: int = 5) -> np.ndarray:
+    """Masque des personnes de l'échantillon de comparaison : celles dont l'identifiant (hexadécimal)
+    vaut 0 modulo ``une_sur``. La règle ne dépend que de l'identifiant : d'une semaine à l'autre, ce
+    sont les mêmes personnes (plus les nouvelles qui la vérifient), quel que soit l'ordre des lignes."""
+    return (ids.str[:8].map(lambda h: int(h, 16)) % une_sur == 0).to_numpy()
+
+
+def renumeroter(nouveau: dict, ancien: dict, df: pd.DataFrame) -> dict:
+    """Donne aux segments du nouveau modèle les numéros (et les noms) des segments de l'ancien.
+
+    KMeans numérote ses groupes au hasard : sans cela, un réentraînement pourrait appeler « 2 » ce qui
+    était « 4 ». On associe chaque nouveau groupe à l'ancien groupe avec lequel il partage le plus de
+    clients (affectation optimale, algorithme hongrois, sur la table de contingence), puis on permute
+    les centres : ``predict`` rend alors directement les anciens numéros.
+    """
+    from scipy.optimize import linear_sum_assignment
+
+    k = nouveau["modele"].n_clusters
+    if ancien["modele"].n_clusters != k:
+        raise ValueError("renumérotation impossible : les deux modèles n'ont pas le même k")
+    contingence = np.zeros((k, k), dtype=int)  # [nouveau, ancien]
+    np.add.at(contingence, (predire(nouveau, df), predire(ancien, df)), 1)
+    lignes, colonnes = linear_sum_assignment(contingence, maximize=True)
+    vers_ancien = np.empty(k, dtype=int)  # vers_ancien[nouveau numéro] = ancien numéro
+    vers_ancien[lignes] = colonnes
+
+    modele = nouveau["modele"]
+    centres = np.empty_like(modele.cluster_centers_)
+    centres[vers_ancien] = modele.cluster_centers_
+    modele.cluster_centers_ = centres
+    modele.labels_ = vers_ancien[modele.labels_].astype(modele.labels_.dtype)
+    nouveau["noms_segments"] = dict(ancien["noms_segments"])
+    return nouveau
+
+
+def comparer(ancien: dict, nouveau: dict, df: pd.DataFrame, une_sur: int = 5) -> dict:
+    """Scores des deux modèles sur les mêmes personnes.
+
+    - silhouette sur l'échantillon fixe, calculée pour les deux partitions dans le MÊME espace
+      (les indicateurs standardisés par le nouveau modèle) : seules les partitions diffèrent ;
+    - taille de chaque segment (part des clients) ;
+    - part des clients qui changeraient de segment (après renumérotation).
+    """
+    X = nouveau["scaler"].transform(variables_modele(df, nouveau["valeurs_manquantes"]))
+    s_ancien, s_nouveau = predire(ancien, df), predire(nouveau, df)
+    masque = echantillon_fixe(df.id_personne, une_sur)
+    k = nouveau["modele"].n_clusters
+
+    def tailles(seg):
+        return {ancien["noms_segments"][i]: round(float(x), 4)
+                for i, x in enumerate(np.bincount(seg, minlength=k) / len(seg))}
+
+    return {
+        "nb_clients": int(len(df)),
+        "taille_echantillon": int(masque.sum()),
+        "silhouette_ancien": float(silhouette_score(X[masque], s_ancien[masque])),
+        "silhouette_nouveau": float(silhouette_score(X[masque], s_nouveau[masque])),
+        "inertie_nouveau": float(nouveau["modele"].inertia_),
+        "tailles_ancien": tailles(s_ancien),
+        "tailles_nouveau": tailles(s_nouveau),
+        "part_changement": float((s_ancien != s_nouveau).mean()),
+    }
+
+
 def predire(paquet: dict, df: pd.DataFrame) -> np.ndarray:
     """Segment de chaque ligne de ``df`` (predict, sans réentraîner)."""
     if df.empty:
@@ -192,10 +256,22 @@ def enregistrer(paquet: dict, dossier: Path, publier: bool = True) -> Path:
     chemin = dossier / f"segmentation_{paquet['version']}.joblib"
     joblib.dump(paquet, chemin)
     if publier:
-        tmp = dossier / f".{FICHIER_COURANT}.tmp"
-        tmp.write_text(json.dumps({"version": paquet["version"], "fichier": chemin.name}) + "\n")
-        tmp.replace(dossier / FICHIER_COURANT)  # atomique : un DAG ne lit jamais un pointeur à moitié écrit
+        publier_fichier(dossier, paquet["version"], chemin.name)
     return chemin
+
+
+def publier_fichier(dossier: Path, version: str, fichier: str) -> None:
+    """Fait d'un modèle déjà enregistré le modèle courant (celui que lisent les DAG)."""
+    tmp = dossier / f".{FICHIER_COURANT}.tmp"
+    tmp.write_text(json.dumps({"version": version, "fichier": fichier}) + "\n")
+    tmp.replace(dossier / FICHIER_COURANT)  # atomique : un DAG ne lit jamais un pointeur à moitié écrit
+
+
+def charger_fichier(dossier: Path, fichier: str) -> dict:
+    """Un modèle enregistré par nos soins dans modeles/ (joblib exécute du code : jamais d'ailleurs)."""
+    if Path(fichier).name != fichier:
+        raise ValueError(f"nom de fichier attendu, pas un chemin : {fichier!r}")
+    return joblib.load(dossier / fichier)
 
 
 def charger_courant(dossier: Path) -> dict:
@@ -205,6 +281,14 @@ def charger_courant(dossier: Path) -> dict:
 
 
 # --------------------------------------------------------------------------- écriture des segments
+
+# Segment courant recopié dans la dimension client du modèle en étoile (type 1, écrasé).
+SQL_SEGMENTS_DIM_CLIENT = """
+UPDATE dim_client d SET segment = s.segment, nom_segment = s.nom_segment
+FROM segments_clients s
+WHERE s.id_personne = d.id_personne
+  AND (d.segment IS DISTINCT FROM s.segment OR d.nom_segment IS DISTINCT FROM s.nom_segment)
+"""
 
 
 def ecrire_segments(cur, ids: list[str], segments: np.ndarray, paquet: dict) -> dict:

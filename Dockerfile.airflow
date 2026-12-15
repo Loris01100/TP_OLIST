@@ -6,5 +6,5 @@ ARG AIRFLOW_VERSION
 RUN pip install --no-cache-dir \
     "apache-airflow==${AIRFLOW_VERSION}" \
     pandas \
-    scikit-learn \
+    "scikit-learn==1.7.2" \
     joblib

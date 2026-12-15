@@ -14,7 +14,8 @@ BEGIN
     IF manquantes IS NOT NULL THEN
         RAISE EXCEPTION 'Tables d''analyse absentes de la base olist : %', manquantes
             USING HINT = 'Chargez d''abord les données nettoyées et le modèle en étoile '
-                         '(notebooks/04_donnees_finales.ipynb), puis relancez : docker compose up -d boutique';
+                         '(docker compose exec jupyter python src/donnees_finales.py), '
+                         'puis relancez : docker compose up -d boutique';
     END IF;
 END $$;
 

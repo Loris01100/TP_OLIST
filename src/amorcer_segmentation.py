@@ -66,6 +66,7 @@ def main():
     chemin = s.enregistrer(paquet, MODELES)
     with conn, conn.cursor() as cur:
         stats = s.ecrire_segments(cur, df.id_personne.tolist(), segments, paquet)
+        cur.execute(s.SQL_SEGMENTS_DIM_CLIENT)  # le segment dans l'étoile, sans attendre olist_etoile
         # La file n'est pas vidée : ce qui y est arrivé pendant le calcul sera recalculé par le DAG.
         cur.execute("INSERT INTO mise_a_jour_donnees (traitement, date_maj) VALUES ('indicateurs_segments', now()) "
                     "ON CONFLICT (traitement) DO UPDATE SET date_maj = EXCLUDED.date_maj")

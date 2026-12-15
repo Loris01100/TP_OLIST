@@ -245,10 +245,13 @@ def olist_ingestion_commandes():
         log.info("%d fichier(s) en attente traité(s) dans cette exécution", len(noms))
         return noms
 
-    @task(max_active_tis_per_dagrun=8, retries=2, outlets=[COMMANDES])
+    # map_index_template : la tâche porte le nom de son fichier dans l'interface (et dans task_instance,
+    # ce qui permet de mesurer le délai de chaque commande : src/mesurer_fraicheur.py).
+    @task(max_active_tis_per_dagrun=8, retries=2, outlets=[COMMANDES], map_index_template="{{ fichier }}")
     def traiter_fichier(nom: str) -> dict:
         from airflow.providers.postgres.hooks.postgres import PostgresHook
 
+        get_current_context()["fichier"] = nom
         chemin = ENTRANTES / nom
         if not chemin.exists():  # déjà traité par une tentative précédente
             return {"fichier": nom, "statut": "absent", "lignes": 0}

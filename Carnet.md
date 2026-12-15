@@ -438,6 +438,151 @@ chaque fonction. Cela tient à la façon dont les règles sont écrites : une da
 ville normalisée reste la même, une date déjà en UTC n'est pas décalée une seconde fois. Le nettoyage complet prend
 environ 7 s (1,4 million de lignes, dont 1 million pour geolocation).
 
+## Demi-journée 1 — Étape 5 : choisir les données finales
+
+Tout le chargement est fait par [src/donnees_finales.py](src/donnees_finales.py), en une commande :
+
+```
+docker compose exec jupyter python src/donnees_finales.py [--remplacer]
+```
+
+1. lecture des 9 CSV en texte, puis `nettoyage.nettoyer_tout` (aucune règle dans le script) ;
+2. construction des tables finales : renommage, colonnes gardées, et les trois agrégations décrites plus bas ;
+3. schéma [sql/schema.sql](sql/schema.sql), puis tables nettoyées et `rejets_<table>` chargées par `COPY` dans
+   **une seule transaction** ;
+4. modèle en étoile [sql/etoile.sql](sql/etoile.sql) (création et remplissage) ;
+5. contrôle : le chiffre d'affaires de `fait_ventes` doit être celui des tables nettoyées.
+
+Durée : 40 à 47 s. Le script refuse de charger si `commandes` n'est pas vide. `--remplacer` vide d'abord les
+tables nettoyées, les rejets et l'étoile.
+
+> Le premier chargement avait été fait dans un notebook qui n'a jamais été versionné. Ce script le remplace.
+> On l'a validé en le lançant sur une base vide (`olist_verif`) et en comparant chaque table, ligne à ligne, à
+> la base en service (hors commandes de la boutique). Les 19 tables sont identiques, à deux détails près.
+> Les rejets gardent maintenant le texte brut du CSV (`0.00` au lieu de `0.0`). Et 298 produits ont un frais
+> de port catalogue différent d'un centime : l'ancien calcul prenait la médiane en flottant (14,865 devenait
+> 14,8649… puis 14,86), le script la calcule exactement en `Decimal` (14,87).
+
+### Colonne par colonne
+
+| Table source | Colonne | Gardée ? | Sous quelle forme | Usage | Justification |
+|---|---|---|---|---|---|
+| orders | order_id | oui | `commandes.id_commande` char(32) | B, D, C | clé |
+| orders | customer_id | oui | `commandes.id_client` | B, D, C | lien vers le client, donc vers la personne |
+| orders | order_status | oui | `statut` | B, D, C | filtre des ventes (annulées et indisponibles exclues) ; historique du client |
+| orders | order_purchase_timestamp | oui | `date_achat` timestamptz UTC | B, D, C | récence, courbe mensuelle, 20 dernières commandes |
+| orders | order_approved_at | oui | `date_validation` | D | peu utilisée, gardée pour d'éventuels délais de paiement |
+| orders | order_delivered_carrier_date | oui | `date_remise_transporteur` | D | délai vendeur |
+| orders | order_delivered_customer_date | oui | `date_livraison` | D | délai de livraison, retard |
+| orders | order_estimated_delivery_date | oui | `date_livraison_estimee` | D | retard = livrée après le jour promis |
+| order_items | order_id, order_item_id | oui | `articles.(id_commande, numero_article)` | B, D | clé composée : le grain de `fait_ventes` |
+| order_items | product_id, seller_id | oui | `id_produit`, `id_vendeur` | B, D | catégorie vendue, vendeur affecté aux commandes de la boutique |
+| order_items | shipping_limit_date | oui | `date_limite_expedition` | — | gardée (coût nul), aucun usage pour l'instant |
+| order_items | price, freight_value | oui | `prix`, `frais_port` numeric(10,2) | B, D, C | chiffre d'affaires (prix + port), montant par client, **prix catalogue** |
+| payments | les 5 colonnes | oui | `paiements` (`sequence`, `type_paiement`, `echeances`, `montant`) | D, C | moyen de paiement (`dim_paiement`), échéances moyennes du clustering |
+| reviews | review_id | **non** | — | — | identifiant technique ; un seul avis gardé par commande, la clé devient `id_commande` |
+| reviews | order_id | oui | `avis.id_commande` (clé) | D, C | — |
+| reviews | review_score | oui | `note` 1 à 5 | D, C | satisfaction : note moyenne du clustering, `note_avis` des faits |
+| reviews | review_comment_title | **non** | — | — | vide à 88,3 % ; quand il existe, 2 mots en médiane (« Ótimo », « Recomendo »). C'est le message qui porte l'information (seuls 1 737 avis ont un titre sans message) |
+| reviews | review_comment_message | oui | `commentaire` | — | gardé pour une analyse de texte ultérieure ; pas d'usage aujourd'hui |
+| reviews | review_creation_date, review_answer_timestamp | oui | `date_creation`, `date_reponse` | — | permettent de choisir l'avis le plus récent |
+| products | product_id | oui | `produits.id_produit` | B, D | clé |
+| products | product_category_name | oui | `categorie` (FK `categories`) | B, D | catalogue par catégorie, ventes par catégorie |
+| products | product_name_lenght, product_description_lenght | **non** | — | — | longueur d'un texte qu'on n'a pas : aucune information pour la boutique ni l'analyse |
+| products | product_photos_qty | **non** | — | — | la boutique affiche une photo factice |
+| products | product_weight_g | oui | `poids_g` | B, D | fiche produit (le sujet demande le poids) |
+| products | length / height / width | oui | `longueur_cm`, `hauteur_cm`, `largeur_cm` | B | fiche produit ; servent au contrôle de densité |
+| products | *(dérivée)* | ajoutée | `prix` = dernier prix pratiqué | B | voir ci-dessous |
+| products | *(dérivée)* | ajoutée | `frais_port` = médiane des frais payés | B | voir ci-dessous |
+| customers | customer_id, customer_unique_id | oui | `clients.id_client`, `id_personne` | B, D, C | le clustering se fait par personne (`id_personne`) |
+| customers | zip_code_prefix, city, state | oui | `code_postal`, `ville`, `etat` | B, D | inscription validée sur les mêmes listes, carte, CA par État |
+| sellers | les 4 colonnes | oui | `vendeurs` | B, D | vendeur des articles, `dim_vendeur` |
+| geolocation | les 5 colonnes | **agrégées** | `codes_postaux` (un point par préfixe) et `villes` | B, D | 1 million de points pour 19 011 préfixes : on garde la médiane |
+| translation | les 2 colonnes | oui | `categories.(categorie, categorie_en)` | B, D | affichage des catégories ; 3 lignes ajoutées par le nettoyage |
+| client_geo (fournie) | customer_id, latitude, longitude | oui, telle quelle | jointe dans `dim_client` | D | position exacte des clients historiques sur la carte |
+
+B = boutique, D = dashboard, C = clustering.
+
+### Les trois agrégations
+
+- **Prix catalogue** (`produits.prix`) : le **dernier prix** auquel le produit a été vendu. Un même produit a
+  été vendu à plusieurs prix (promotions, hausses) : le dernier est le plus proche d'un « prix du jour ». La
+  moyenne ou la médiane inventerait un prix jamais pratiqué. Les 32 951 produits ont été vendus au moins une
+  fois : aucun n'est sans prix.
+- **Frais de port catalogue** (`produits.frais_port`) : la **médiane** des frais payés pour ce produit. Les
+  frais dépendent de la distance entre l'acheteur et le vendeur : il n'y a pas de « dernier » frais pertinent,
+  la médiane donne une valeur typique et ignore les envois très lointains.
+- **Un point par code postal** (`codes_postaux`, 19 011 lignes) : la médiane de la latitude et de la longitude
+  des points du préfixe (insensible aux points mal placés que l'audit avait trouvés), la ville et l'État les
+  plus fréquents (à égalité, le premier par ordre alphabétique). Il sert de position aux vendeurs et aux
+  clients de la boutique, qui ne sont pas dans `client_geo`.
+- **Villes** (`villes`, 6 453 lignes) : toutes les paires (ville, État) citées par un client, un vendeur ou un
+  point de geolocation, avec la médiane de leurs points (127 villes n'en ont aucun). La boutique refuse à
+  l'inscription une ville absente de cette table.
+
+### Le schéma et les rejets
+
+Les tables nettoyées (`sql/schema.sql`) gardent la forme des fichiers Olist, avec des noms français, des clés
+primaires et des clés étrangères : `articles → commandes, produits, vendeurs`, `commandes → clients`,
+`paiements → commandes`, `avis → commandes`, `produits → categories`. Il n'y a pas de clé étrangère
+`clients.code_postal → codes_postaux` : 279 préfixes de clients n'ont aucun point de geolocation.
+
+Les lignes rejetées par le nettoyage sont gardées dans une table par fichier, **telles qu'elles étaient dans le
+CSV** (tout en texte), avec `raison_rejet`, `source` (`olist_kaggle`) et `date_rejet` :
+
+| Table | Lignes | Raison |
+|---|---|---|
+| `rejets_paiements` | 3 | type de paiement inconnu (`not_defined`, 0 R$) |
+| `rejets_avis` | 551 | avis plus ancien pour la même commande |
+| `rejets_geolocalisation` | 279 700 | point en double (279 669), point hors du Brésil (31) |
+| les 6 autres | 0 | — |
+
+### Le modèle en étoile
+
+```
+                          dim_date
+                (cle_date AAAAMMJJ, annee_mois,
+                 trimestre, jour_semaine, week-end)
+                             │
+  dim_client ────────┐       │       ┌──────── dim_produit
+  (cle_client,       │       │       │         (cle_produit, categorie,
+   id_personne,      ▼       ▼       ▼          categorie_en, poids_g)
+   ville, etat,   ┌───────────────────────┐
+   lat, lng,      │      fait_ventes      │
+   segment)       │ grain : 1 article     │
+                  │ (id_commande,         │
+                  │  numero_article)      │
+                  │ prix, frais_port,     │
+                  │ montant, statut,      │
+                  │ delai_livraison,      │
+                  │ en_retard, note_avis  │
+                  └───────────────────────┘
+  dim_vendeur ───────┘               └──────── dim_paiement
+  (cle_vendeur, ville,                         (type_principal,
+   etat, lat, lng)                              paiement_echelonne)
+```
+
+- **Grain** : un article d'une commande ni annulée ni indisponible. C'est le grain le plus fin qui porte un
+  montant, et toutes les questions du dashboard (CA, panier moyen, catégories, retards) s'y agrègent.
+- **Clés de substitution** entières (`cle_client`…) : la table de faits reste étroite, et une dimension pourra
+  évoluer sans toucher aux identifiants Olist. `cle_date` est le jour au format AAAAMMJJ, lisible tel quel.
+- **Dates** : le jour d'achat **à São Paulo** (celui que voit le client et l'équipe), pas le jour UTC.
+- **`dim_paiement`** : 10 lignes (5 types, dont « aucun », × échelonné ou non). Le type d'une commande est
+  celui de son plus gros paiement.
+- **Montant** = prix + port, calculé une fois au chargement.
+
+**Contrôle du chiffre d'affaires** (sur l'historique Olist, base vide rechargée par le script) :
+
+| Calcul | Chiffre d'affaires | Lignes |
+|---|---|---|
+| `SELECT sum(montant) FROM fait_ventes` | 15 735 527,03 R$ | 112 101 |
+| `articles ⋈ commandes`, statut ni `canceled` ni `unavailable`, Σ (prix + port) | 15 735 527,03 R$ | 112 101 |
+
+Identiques, au centime et à la ligne : le grain est respecté et aucune jointure ne duplique ni ne perd de
+ligne. L'écart avec les 15 843 553,24 R$ de l'étape 4 (108 026,21 R$, 549 articles) correspond aux articles des
+commandes annulées ou indisponibles, exclus des ventes par choix. Le DAG `olist_qualite` refait ce contrôle
+toutes les 10 minutes (demi-journée 3, étape 5).
+
 ## Demi-journée 2 — Étape 2 : inscription, connexion, catalogue, panier
 
 Le service `boutique` (FastAPI + uvicorn, gabarits Jinja) est dans `boutique/`, sur le port 8000.
@@ -681,6 +826,7 @@ python src/amorcer_segmentation.py entrainer --k 6 --publier --noms "…"
 Le script se lance **dans le conteneur Airflow**, avec `OLIST_DSN="$AIRFLOW_CONN_OLIST_POSTGRES"`. Le
 conteneur jupyter a scikit-learn 1.9.1, Airflow a 1.7.2. Un modèle joblib n'est garanti que pour la version
 qui l'a écrit : on entraîne donc là où l'on fera les `predict`.
+(Depuis l'étape 4 de la demi-journée 3, `scikit-learn==1.7.2` est épinglé dans les deux images.)
 
 **`indicateurs_clients`** (une ligne par personne, `id_personne` = `customer_unique_id`) : 94 993 personnes.
 Le périmètre est celui de `fait_ventes` : commandes ni annulées ni indisponibles, avec au moins un article.
@@ -844,3 +990,240 @@ montre le chiffre d'affaires par État. La carte reste à faire (journée 4).
 Le client n'apparaît qu'**après sa première commande chargée**. Un compte inscrit qui n'a pas commandé n'a ni
 indicateurs, ni segment, ni ligne dans `dim_client`. Il apparaît sans segment (« — ») dans la liste des
 clients. C'est aussi le cas des 1 122 personnes historiques qui n'ont que des commandes annulées.
+
+## Demi-journée 3 — Étape 4 : le DAG de réentraînement
+
+`dags/olist_reentrainement.py` : chaque lundi à 3 h UTC (`0 3 * * 1`), `catchup=False`, une exécution à la
+fois. Paramètres pour un lancement manuel : `graine` (42) et `seuil_changement` (0,30).
+
+```
+reentrainer ──► comparer ──► decider (@task.branch) ──┬──► publier ───────┐
+                                                      └──► garder_ancien ─┴──► historiser
+```
+
+1. **reentrainer** : recalcule `indicateurs_clients` pour **toutes** les personnes, entraîne un KMeans avec le
+   **même k** que le modèle publié, le renumérote (voir plus bas) et l'enregistre, daté, dans
+   `modeles/segmentation_<version>.joblib`, **sans le publier**.
+2. **comparer** : sur les mêmes personnes,
+   - **silhouette sur un échantillon fixe** : les personnes dont l'identifiant (hexadécimal) vaut 0 modulo 5,
+     soit environ 19 000. La règle ne dépend que de l'identifiant : d'une semaine à l'autre, ce sont les mêmes
+     personnes, plus les nouvelles qui la vérifient. Les deux silhouettes sont calculées dans le **même
+     espace** (indicateurs standardisés par le nouveau modèle) : seule la partition change ;
+   - **taille de chaque segment**, avant et après ;
+   - **part des clients qui changeraient de segment**.
+3. **decider** : publié si la silhouette du nouveau est **strictement meilleure** ET si **moins de 30 %** des
+   clients changent de segment ; sinon l'ancien est gardé.
+4. **publier** : resegmente tout le monde (`segments_clients`, `historique_segments`) dans une transaction,
+   puis seulement fait pointer `modeles/modele_courant.json` vers le nouveau fichier (écriture atomique). Si
+   l'écriture en base échoue, les DAG gardent l'ancien modèle, cohérent avec `segments_clients`. La tâche met
+   à jour l'asset `segments`, ce qui déclenche `olist_etoile` et recopie les segments dans `dim_client`.
+   **garder_ancien** écrit une alerte (`WARNING ALERTE réentraînement : modèle … REFUSÉ, … reste en service`)
+   dans les journaux.
+5. **historiser** (`none_failed_min_one_success`, pour tourner après l'une ou l'autre branche) : une ligne par
+   modèle dans `historique_modeles` (version, fichier, k, silhouette, inertie, tailles des segments en JSON,
+   modèle comparé, part de changement, décision et raison). Le modèle en service, s'il n'y est pas encore
+   (publié par l'amorçage), est inscrit avec la décision `initial`.
+
+**Renuméroter les segments.** KMeans numérote ses groupes au hasard : réentraîné, il peut appeler « 2 » le
+groupe qui s'appelait « 4 ». Sans précaution, la comparaison compterait comme « changements » des clients qui
+n'ont pas bougé, et le marketing verrait ses segments changer de nom. On associe donc chaque nouveau groupe à
+l'ancien groupe avec lequel il partage le plus de clients : c'est une affectation optimale sur la table de
+contingence (algorithme hongrois, `scipy.optimize.linear_sum_assignment`). Puis on permute les centres du
+nouveau modèle : son `predict` rend directement les anciens numéros, et il reprend leurs noms.
+
+**Même date de référence.** La récence est calculée par rapport au « aujourd'hui » du modèle publié
+(17/10/2018, la dernière commande Olist). Les commandes de la boutique datent de 2026. Si l'on prenait
+aujourd'hui comme référence, tous les clients historiques auraient plus de 2 900 jours de récence, et la
+variable n'aurait plus de sens. Les commandes de la boutique ont donc une récence de 0.
+
+### Essai
+
+| Lancement | Modèle comparé | Silhouette nouveau / ancien | Clients qui changent | Décision |
+|---|---|---|---|---|
+| 1. planifié (créneau du lundi rattrapé au démarrage) | v20261127 (amorçage) | 0,2932 / 0,2932 | 0,02 % | **refusé** : pas strictement meilleur |
+| 2. manuel, `graine` = 7 | v20261127 | 0,2932 / 0,2932 | 0,01 % | **refusé** |
+| 3. manuel, après publication à la main d'un modèle « vieilli » | v…_vieilli | 0,2932 / **0,1105** | **40,2 %** | **refusé** : trop de changements |
+| 4. manuel, `seuil_changement` = 0,5 | v…_vieilli | 0,2932 / 0,1105 | 40,2 % | **publié** |
+
+- **1 et 2** : les données ont à peine bougé (61 commandes de la boutique sur 95 000 personnes) et KMeans
+  (`n_init=10`) retombe sur la même solution, quelle que soit la graine. La renumérotation fonctionne : les
+  tailles des segments sont identiques, nom par nom, au dixième de point près. Avec une règle « au moins aussi
+  bon », chaque semaine aurait publié un modèle identique, et le changement de version aurait réécrit 95 000
+  lignes d'historique pour rien. D'où le « strictement meilleur ».
+- **3** : pour tester la branche de publication, on a simulé un modèle vieilli : un KMeans entraîné seulement
+  sur les 42 644 personnes dont la dernière commande date d'avant 2018, publié à la main. Le modèle réentraîné
+  est bien meilleur (silhouette × 2,7), mais 40 % des clients changeraient de segment : la règle le refuse. Un
+  modèle très vieilli ne peut donc jamais être remplacé automatiquement : la règle protège la stabilité, et
+  l'alerte demande une décision humaine.
+- **4** : c'est cette décision humaine. On relance à la main avec un seuil de 50 %. Le modèle est publié :
+  94 999 personnes resegmentées, 94 999 périodes d'historique fermées puis rouvertes (189 999 lignes dans
+  `historique_segments`), puis `olist_etoile` est déclenché par l'asset et met à jour `dim_client`.
+
+Durées : `reentrainer` 16 s (dont le recalcul complet des indicateurs), `comparer` 15 s (deux silhouettes sur
+19 000 points), `publier` 9 s.
+
+**Piège : les versions de scikit-learn.** Un premier modèle « vieilli » avait été entraîné dans le conteneur
+jupyter (scikit-learn 1.9.1), alors qu'Airflow a la 1.7.2. Un modèle sérialisé par joblib n'est garanti que
+pour la version qui l'a produit. On l'a refait dans le conteneur Airflow, puis épinglé `scikit-learn==1.7.2`
+dans `Dockerfile.airflow` et `Dockerfile.jupyter`.
+
+### Questions
+
+**Pourquoi ne pas réentraîner à chaque nouvelle commande ?**
+- **Coût** : il faut recalculer les indicateurs de 95 000 personnes et un KMeans à 10 initialisations, soit environ 30 s. Avec une
+  commande toutes les 6 s au rythme du robot, le calcul ne finirait jamais.
+- **Inutile** : une commande sur 100 000 ne change pas la structure des groupes (essais 1 et 2 : 0,01 % de
+  clients déplacés). Pour un client, `olist_indicateurs_segments` suffit : il recalcule ses indicateurs et lui
+  attribue un segment avec `predict`, en quelques secondes.
+- **Instable** : un modèle réentraîné en continu « suit » le bruit des dernières commandes. Un segment se
+  définit par ses centres, et l'équipe a besoin qu'ils restent fixes.
+
+**Que verrait l'équipe marketing si les numéros de segments changeaient chaque jour ?** Elle ne pourrait plus
+rien suivre. Une campagne ciblant le « segment 3 » toucherait d'autres clients d'un jour à l'autre. Un
+tableau « CA par segment » comparerait des groupes différents sous le même nom. Et les clients recevraient
+des messages contradictoires (une offre « fidélité » puis une offre « premier achat »). C'est pourquoi :
+- le modèle n'est réentraîné qu'une fois par semaine ;
+- ses segments sont **renumérotés** sur l'ancien modèle (mêmes numéros, mêmes noms) ;
+- il n'est publié que s'il déplace moins de 30 % des clients ;
+- chaque changement est daté dans `historique_segments`, avec la version du modèle.
+
+## Demi-journée 3 — Étape 5 : le DAG de qualité
+
+`dags/olist_qualite.py` : toutes les 10 minutes (`*/10 * * * *`), `catchup=False`, une exécution à la fois.
+Il y a **une tâche par contrôle**, pour que la grille montre en rouge celui qui échoue (avec des exemples dans
+son journal), puis une tâche `bilan` (`all_done`). `bilan` écrit le compte rendu dans
+`donnees/comptes_rendus/qualite.jsonl` et **échoue si un contrôle a échoué** : l'exécution entière est alors
+rouge. Sans ce dernier échec, un `bilan` vert en bout de DAG aurait suffi à rendre l'exécution verte, car Airflow
+juge une exécution sur ses tâches finales.
+
+| Tâche | Contrôle | Seuil |
+|---|---|---|
+| `commandes_sans_article` | aucune commande de la boutique (ni annulée ni indisponible) sans article | 0 |
+| `montants_negatifs` | prix > 0, port ≥ 0, paiements ≥ 0 dans `articles`, `paiements`, `produits`, `fait_ventes` | 0 |
+| `clients_sans_position` | tout `dim_client` a une latitude et une longitude | 0 |
+| `paiements_egaux_articles` | commandes des dernières 24 h : Σ paiements = Σ (prix + port) | tolérance 0,01 R$ |
+| `fraicheur_entrantes` | aucun fichier dans `entrantes/` depuis plus de 10 min | 0 fichier |
+| `volume_rejets` | fichiers rejetés dans la dernière heure | 10 |
+| `etoile_chiffre_affaires` | CA et nombre de lignes de `fait_ventes` = ceux des tables nettoyées | égalité exacte |
+| `etoile_orphelins` | aucune ligne de faits sans sa date, son client, son produit, son vendeur, son paiement | 0 |
+
+Les seuils sont des **Variables Airflow**, avec une valeur par défaut si elles n'existent pas :
+`olist_qualite_seuil_rejets_heure` (10), `olist_qualite_tolerance_paiement` (0,01),
+`olist_qualite_fenetre_recente_heures` (24), `olist_qualite_attente_max_minutes` (10). On les change dans
+*Admin → Variables*, sans redéployer.
+
+Choix faits :
+- **Commandes sans article** : l'historique Olist en contient 8 qui ne sont ni annulées ni indisponibles
+  (5 `created`, 2 `invoiced`, 1 `shipped`). Ce sont des faits connus de l'audit. Le contrôle porte sur les
+  commandes postérieures à 2019, celles de la boutique, sinon il serait rouge en permanence.
+- **Paiements = articles** sur les commandes récentes seulement : l'historique a des écarts normaux (intérêts
+  des paiements échelonnés, voir l'audit). La tolérance est la même qu'à l'ingestion (0,01 R$).
+- **Fraîcheur** : l'âge d'un fichier est sa date de modification. La boutique l'écrit juste avant le
+  `os.replace` qui le rend visible, c'est donc l'heure d'arrivée dans `entrantes/`.
+- **Volume de rejets** : on compte les `<fichier>.raison.txt` écrits dans l'heure, pas les CSV. Un CSV déplacé
+  par `os.replace` garde l'heure à laquelle la boutique l'a écrit, pas celle du rejet.
+- **Chiffre d'affaires de l'étoile** : juste après une ingestion, `olist_etoile` met quelques secondes à
+  ajouter les faits, et le contrôle verrait un écart qui n'en est pas un. Cette tâche a donc 2 nouveaux essais
+  à une minute d'intervalle avant d'échouer. Les autres contrôles échouent tout de suite
+  (`AirflowFailException`) : une donnée fausse ne se corrigera pas en réessayant.
+
+### Essai : l'ingestion arrêtée 15 minutes
+
+Le robot tourne à 10 commandes par minute. Le DAG d'ingestion est suspendu (`airflow dags pause`) de
+**08:26:01 à 08:41:01**. Le créneau de la suspension est choisi pour qu'une exécution de qualité (à :x0) tombe
+entre la 10ᵉ et la 15ᵉ minute.
+
+| Exécution de `olist_qualite` | Résultat |
+|---|---|
+| 08:20 | vert |
+| 08:30 | **vert** : les fichiers n'attendent que depuis 4 min au plus |
+| 08:40 | **rouge** : seul `fraicheur_entrantes` échoue. `fraicheur_entrantes : 47 > 0`, 142 fichiers en attente, le plus ancien depuis 14,6 min (`commande_20261215T082522Z_….csv`). Les 7 autres contrôles sont verts, dont le CA de l'étoile (16 607 070,30 R$ = 16 607 070,30 R$, 116 914 lignes) |
+| 08:50 | **vert à nouveau** : 18 fichiers en attente, le plus ancien depuis 1,9 min ; CA de l'étoile = tables (17 491 203,76 R$, 121 972 lignes) ; 349 commandes récentes avec paiements = articles |
+
+Le contrôle détecte donc l'arrêt sans fausse alarme sur les autres. À la reprise, une seule exécution
+d'ingestion a rattrapé les 142 fichiers (`catchup=False`, et la tâche prend tout le dossier).
+
+**Observation** : suspendre un DAG dans Airflow 3 fige aussi l'exécution **déjà commencée**. Celle de 08:26
+avait listé ses 18 fichiers à 08:26:02, une seconde avant la suspension. Ses tâches `traiter_fichier` n'ont
+démarré qu'à la reprise : durée de l'exécution 911,5 s, contre une dizaine d'habitude. C'est pourquoi des
+fichiers de 08:25 attendaient encore à 08:40. Aucun fichier n'a été perdu ni chargé deux fois : 18 traités,
+0 en échec, puis CA de l'étoile égal à celui des tables.
+
+**Non exercé pendant l'essai** : `volume_rejets` est resté à 0. Les comportements anormaux du robot sont
+refusés par la boutique elle-même (ville inconnue), ils ne produisent donc pas de fichier rejeté. Le seuil n'a
+pas été franchi ; pour le voir rouge, il faut déposer des fichiers invalides à la main, comme à l'étape 2.
+
+## Demi-journée 3 — Étape 6 : mesurer la fraîcheur du dashboard
+
+Outil : [src/mesurer_fraicheur.py](src/mesurer_fraicheur.py), lancé pendant que le robot commande à 10 commandes
+par minute :
+
+```
+python src/robot_clients.py --url http://boutique:8000 --commandes-par-minute 10 --duree 50
+python src/mesurer_fraicheur.py --url http://boutique:8000 --commandes 20      # identifiants admin en variables d'environnement
+```
+
+Il se connecte en administrateur, recharge le dashboard chaque seconde et note l'heure à laquelle chaque
+nouvelle commande apparaît dans les « 20 dernières commandes ». Le clic « Commander » est l'heure
+`commandes_boutique.date_commande` enregistrée par la boutique (à la seconde). Pour décomposer le délai, il lit
+les heures enregistrées par la chaîne :
+- heure d'écriture du fichier (`os.replace` la conserve) ;
+- `task_instance` d'Airflow : fin de `lister_fichiers`, début et fin de la tâche `traiter_fichier` de **ce
+  fichier** (retrouvée grâce au `map_index_template` ajouté à l'ingestion, qui donne à chaque tâche dynamique
+  le nom de son fichier) ;
+- début de `ajouter_dimensions` et fin de `ajouter_faits` de la première exécution d'`olist_etoile` qui suit.
+
+Le détail est dans `donnees/comptes_rendus/fraicheur.csv` (copie : [docs/fraicheur_mesure.csv](docs/fraicheur_mesure.csv)).
+
+### Résultat (27 commandes, 15/12/2026 08:15 à 08:18 UTC, 3 exécutions d'ingestion)
+
+| Étape | Moyenne | Min | Max |
+|---|---|---|---|
+| **Total : clic → visible sur le dashboard** | **64,0 s** | **16,2 s** | **126,5 s** |
+| 1. boutique : clic → fichier écrit | 0,5 s | 0,0 s | 1,0 s |
+| 2. attente du créneau `*/2` + `lister_fichiers` | 52,0 s | 2,9 s | 119,9 s |
+| 3. démarrage des tâches `traiter_fichier` | 3,7 s | 0,2 s | 7,8 s |
+| 4. `traiter_fichier` : lecture, nettoyage, chargement, déplacement | 2,9 s | 1,7 s | 6,2 s |
+| 5. déclenchement d'`olist_etoile` par l'asset | 1,8 s | 0,4 s | 3,8 s |
+| 6. `olist_etoile` : dimensions + faits validés | 3,0 s | 1,8 s | 3,1 s |
+| 7. rechargement du dashboard (toutes les secondes) | 0,1 s | −4,2 s | 1,1 s |
+
+Une première mesure, juste après le démarrage du robot (20 commandes, dont 19 traitées dans un même lot), a
+donné 73,1 s en moyenne, 9,2 s au minimum et 129,3 s au maximum.
+
+Le total est exact à ±1 s (le clic est enregistré à la seconde près). Les étapes intermédiaires le sont à
+quelques secondes près : Airflow enregistre la fin d'une tâche **après** son COMMIT (déplacement du fichier,
+événement d'asset, XCom). Une exécution d'`olist_etoile` peut donc avoir pris la commande alors que
+`traiter_fichier` n'était pas encore « fini », d'où les −4,2 s de la dernière ligne.
+
+### D'où vient le délai
+
+- **L'attente du créneau domine : 52 s sur 64 en moyenne** (80 %). Le DAG tourne toutes les 2 minutes : une
+  commande attend entre 0 et 120 s le passage suivant, 60 s en moyenne. C'est ce qui fait l'écart entre le
+  minimum (16 s, commande arrivée juste avant le passage) et le maximum (126 s, juste après).
+- **Le reste est fixe, environ 12 s** : la boutique (0,5 s), le démarrage des tâches Airflow (3,7 s : chaque
+  tâche est un processus, et 8 au plus tournent en parallèle, d'où jusqu'à 7,8 s pour les derniers fichiers d'un
+  lot), le nettoyage et le chargement (2,9 s, alors que lire et nettoyer un fichier prend 29 ms, mesuré sur 50
+  fichiers : le reste est le démarrage de la tâche et l'écriture en base), le déclenchement par l'asset (1,8 s), puis l'étoile (3 s pour trois tâches).
+- Le travail utile (lire et nettoyer le fichier : 29 ms, insérer quelques lignes) pèse moins d'une seconde. Tout le reste est de
+  l'**orchestration** : attendre un créneau, démarrer des processus, passer d'un DAG à l'autre.
+
+Pour descendre sous la minute avec Airflow, on pourrait planifier toutes les minutes (moyenne ≈ 30 + 12 s),
+ou déclencher l'ingestion par un événement (capteur de fichier, asset). On resterait de toute façon à une
+dizaine de secondes de frais fixes, sans jamais atteindre la seconde.
+
+### Ce délai est-il acceptable ? (reprise des éléments de la demi-journée 2, étape 4)
+
+| Élément du dashboard | Décision qu'il aide à prendre | 1 à 2 min de retard : acceptable ? |
+|---|---|---|
+| Heure de mise à jour | faire confiance aux chiffres, voir une panne | **oui**, c'est justement elle qui affiche le retard |
+| 20 dernières commandes | réagir vite à une anomalie, voir arriver une commande | **non** : c'est l'élément « en direct ». Une commande anormale (panier énorme, fraude) doit être vue en secondes, et la démonstration de la soutenance montre une commande qui apparaît en direct. **Candidat au temps réel (journée 4)** |
+| Chiffre d'affaires, nombre de commandes, panier moyen | objectifs, effet d'une promotion | **oui** pour le pilotage, qui se fait à l'heure ou à la journée. Un compteur du jour en direct serait un plus (suivre une promotion qui démarre) : candidat secondaire au temps réel |
+| Part d'articles livrés en retard | relancer vendeurs et transporteurs | **oui** : les livraisons se comptent en jours |
+| CA des 12 derniers mois | saisonnalité, stocks | **oui** : une mise à jour par jour suffirait |
+| Top 10 des États | marketing, logistique | **oui** : la répartition ne bouge pas en 2 minutes |
+| Segment des clients (liste des clients) | ciblage marketing | **oui** : le segment est attribué en 2 minutes et le modèle ne change qu'une fois par semaine |
+
+En résumé, seuls les éléments « ce qui se passe maintenant » ont besoin du temps réel : les dernières commandes,
+et à la rigueur les compteurs du jour. Tout le reste peut rester en batch. Ce sera le point de départ de la
+journée 4 : Kafka et Flink pour les premiers, Airflow pour les seconds.

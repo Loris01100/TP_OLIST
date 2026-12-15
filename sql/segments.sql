@@ -54,6 +54,26 @@ CREATE TABLE IF NOT EXISTS personnes_a_recalculer (
     depuis      timestamptz NOT NULL DEFAULT now()
 );
 
+-- Chaque modèle entraîné par olist_reentrainement (demi-journée 3, étape 4), publié ou non, avec ses scores.
+-- Le modèle publié au moment du premier réentraînement y est inscrit avec la décision 'initial'.
+-- Les scores sont ceux de la comparaison : mêmes personnes, échantillon fixe, même espace standardisé.
+CREATE TABLE IF NOT EXISTS historique_modeles (
+    version             varchar(30)  PRIMARY KEY,        -- = nom du fichier modeles/segmentation_<version>.joblib
+    fichier             varchar(80)  NOT NULL,
+    date_entrainement   timestamptz  NOT NULL,
+    k                   smallint     NOT NULL,
+    nb_clients          integer,
+    silhouette          numeric(6,4),                    -- sur l'échantillon fixe
+    inertie             double precision,
+    tailles_segments    jsonb,                           -- {"nom du segment": part des clients}
+    version_comparee    varchar(30),                     -- modèle publié au moment de la comparaison
+    silhouette_comparee numeric(6,4),
+    part_changement     numeric(6,4),                    -- part des clients qui changeraient de segment
+    decision            varchar(8)   NOT NULL CHECK (decision IN ('initial', 'publié', 'refusé')),
+    raison              text,
+    date_decision       timestamptz  NOT NULL DEFAULT now()
+);
+
 -- Le segment dans la dimension client du modèle en étoile : écrasé (type 1), l'historique est
 -- dans historique_segments (voir CARNET.md).
 ALTER TABLE dim_client ADD COLUMN IF NOT EXISTS segment     smallint;
